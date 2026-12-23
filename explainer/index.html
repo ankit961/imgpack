@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>How imgpack works</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Big+Shoulders+Display:wght@700;900&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root {
+  /* layout: one reading column of about 66 characters; figures break out to the full 1080px measure.
+     Section numbers are drawn as cattle ear tags, and the tag's yellow is the page's only accent. */
+  --ground: #eef0ec;
+  --panel: #f8f9f6;
+  --ink: #14181a;
+  --muted: #566067;
+  --line: #c9cfca;
+  --tag: #f5b700;
+  --tag-ink: #1c1600;
+  --jpeg: #647886;
+  --worse: #b5482f;
+  --font-display: "Big Shoulders Display", "Arial Narrow", "Helvetica Neue", sans-serif;
+  --font-body: "Atkinson Hyperlegible", "Segoe UI", Helvetica, Arial, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ground: #121516; --panel: #1a1e20; --ink: #e8ece9; --muted: #9ba6aa; --line: #30383b;
+    --tag: #f5b700; --tag-ink: #1c1600; --jpeg: #8fa2af; --worse: #e07a5f;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --ground: #121516; --panel: #1a1e20; --ink: #e8ece9; --muted: #9ba6aa; --line: #30383b;
+  --tag: #f5b700; --tag-ink: #1c1600; --jpeg: #8fa2af; --worse: #e07a5f;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--ground); color: var(--ink); font-family: var(--font-body); font-size: 17px; line-height: 1.55; }
+.wrap { max-width: 1080px; margin: 0 auto; padding: 0 20px 96px; }
+p, ul, ol { max-width: 66ch; margin: 0; }
+.prose { display: flex; flex-direction: column; gap: 14px; }
+h1, h2, h3 { font-family: var(--font-display); line-height: 1.02; margin: 0; text-wrap: balance; letter-spacing: 0.01em; }
+h1 { font-size: clamp(44px, 8vw, 86px); font-weight: 900; text-transform: uppercase; max-width: 14ch; }
+h2 { font-size: clamp(30px, 4.6vw, 44px); font-weight: 900; text-transform: uppercase; }
+h3 { font-size: 22px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+a { color: inherit; text-decoration-color: var(--tag); text-decoration-thickness: 2px; text-underline-offset: 3px; }
+code, .num { font-family: var(--font-mono); font-size: 0.92em; font-variant-numeric: tabular-nums; }
+strong { font-weight: 700; }
+:focus-visible { outline: 3px solid var(--tag); outline-offset: 2px; }
+
+/* ---- hero ---- */
+.hero { padding: 44px 0 8px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 460px); gap: 36px; align-items: start; }
+.eyebrow { font-family: var(--font-mono); font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 14px; }
+.lede { font-size: 20px; line-height: 1.45; margin-top: 18px; }
+.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; margin-top: 26px; border-top: 2px solid var(--ink); max-width: 560px; }
+.stat { padding: 12px 14px 0 0; }
+.stat b { display: block; font-family: var(--font-display); font-weight: 900; font-size: 40px; line-height: 1; }
+.stat span { display: block; font-size: 14px; color: var(--muted); line-height: 1.3; margin-top: 4px; }
+
+/* ---- figures ---- */
+figure { margin: 0; }
+.fig { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 16px; }
+figcaption { font-size: 14.5px; color: var(--muted); margin-top: 10px; max-width: 78ch; line-height: 1.45; }
+.panels { display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); align-items: start; }
+.panel-title { font-family: var(--font-mono); font-size: 12.5px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); margin: 0 0 8px; }
+canvas { display: block; max-width: 100%; height: auto; border-radius: 3px; }
+canvas.pick { cursor: crosshair; touch-action: manipulation; }
+.readout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; margin-top: 12px; }
+.readout div { border-top: 1px solid var(--line); padding-top: 6px; font-size: 14px; color: var(--muted); }
+.readout b { display: block; font-family: var(--font-mono); font-size: 19px; color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+button, select { font: inherit; font-size: 15px; color: var(--ink); background: var(--ground); border: 1.5px solid var(--ink); border-radius: 4px; padding: 6px 12px; cursor: pointer; }
+button:hover { background: var(--tag); color: var(--tag-ink); border-color: var(--tag-ink); }
+button.primary { background: var(--tag); color: var(--tag-ink); border-color: var(--tag-ink); font-weight: 700; }
+button:disabled { opacity: 0.45; cursor: default; background: var(--ground); color: var(--ink); }
+label { font-size: 14.5px; color: var(--muted); }
+input[type="range"] { accent-color: var(--tag); width: min(100%, 360px); }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13.5px; color: var(--muted); margin-top: 10px; }
+.swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; border: 1px solid var(--line); }
+
+/* ---- sections ---- */
+section { padding-top: 64px; display: flex; flex-direction: column; gap: 20px; }
+.head { display: flex; gap: 18px; align-items: center; }
+.eartag { flex: none; position: relative; width: 58px; height: 64px; background: var(--tag); color: var(--tag-ink); border-radius: 8px 8px 12px 12px; display: flex; align-items: flex-end; justify-content: center; padding-bottom: 4px; font-family: var(--font-display); font-weight: 900; font-size: 34px; line-height: 1; font-variant-numeric: tabular-nums; }
+.eartag::before { content: ""; position: absolute; top: 7px; left: 50%; width: 10px; height: 10px; margin-left: -5px; border-radius: 50%; background: var(--ground); }
+.cols { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 28px; align-items: start; }
+.math { border-left: 4px solid var(--tag); padding: 2px 0 2px 16px; display: flex; flex-direction: column; gap: 8px; }
+.math .panel-title { margin: 0; }
+.math p { font-size: 15.5px; }
+.eq { font-family: var(--font-mono); font-size: 14.5px; line-height: 1.6; overflow-x: auto; white-space: nowrap; padding: 2px 0; max-width: 100%; }
+
+/* ---- 8 x 8 grids ---- */
+.g8 { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 2px; max-width: 344px; }
+.g8 button, .g8 span { aspect-ratio: 1; min-width: 0; padding: 0; border: 1px solid var(--line); border-radius: 2px; background: var(--ground); color: var(--ink); font-family: var(--font-mono); font-size: 12.5px; display: flex; align-items: center; justify-content: center; font-variant-numeric: tabular-nums; }
+.g8 .zero { color: var(--muted); opacity: 0.55; }
+.g8 button { cursor: pointer; }
+.g8 button:hover { border-color: var(--ink); background: var(--ground); color: var(--ink); }
+.g8 .sel { outline: 3px solid var(--ink); outline-offset: -1px; z-index: 1; }
+.g8 .edge { border-color: var(--muted); }
+.note { font-size: 14px; color: var(--muted); }
+
+/* ---- tables ---- */
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; font-size: 14.5px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 4px 14px 4px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { font-family: var(--font-mono); font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); font-weight: 400; }
+td.r, th.r { text-align: right; }
+td.mono { font-family: var(--font-mono); }
+tr.hl td { background: color-mix(in srgb, var(--tag) 30%, transparent); }
+
+/* ---- bar charts ---- */
+.bars { display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); gap: 3px; align-items: end; height: 150px; border-bottom: 1.5px solid var(--ink); }
+.bars div { background: var(--jpeg); border-radius: 2px 2px 0 0; min-height: 1px; }
+.bars .hit { background: var(--tag); outline: 1.5px solid var(--tag-ink); }
+.barlabels { display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); gap: 3px; font-family: var(--font-mono); font-size: 9.5px; color: var(--muted); text-align: center; margin-top: 4px; }
+.hbar { display: grid; grid-template-columns: 150px minmax(0, 1fr) 70px; gap: 10px; align-items: center; font-size: 14.5px; margin: 5px 0; }
+.hbar i { display: block; height: 16px; border-radius: 2px; background: var(--jpeg); }
+.hbar i.us { background: var(--tag); outline: 1px solid var(--tag-ink); }
+.hbar span:last-child { font-family: var(--font-mono); text-align: right; }
+.cmp-head { font-family: var(--font-mono); font-size: 12.5px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); margin: 14px 0 2px; }
+
+svg { max-width: 100%; height: auto; display: block; color: var(--ink); }
+svg text { font-family: var(--font-mono); font-size: 12px; fill: currentColor; }
+.callout { border: 1.5px solid var(--ink); border-radius: 6px; padding: 14px 16px; background: var(--panel); }
+.callout p { max-width: 78ch; }
+ul.plain { padding-left: 20px; display: flex; flex-direction: column; gap: 8px; }
+footer { margin-top: 72px; border-top: 2px solid var(--ink); padding-top: 14px; font-size: 14px; color: var(--muted); }
+footer p { max-width: 90ch; }
+
+@media (max-width: 820px) {
+  .hero, .cols { grid-template-columns: minmax(0, 1fr); }
+  .hbar { grid-template-columns: 110px minmax(0, 1fr) 64px; }
+  body { font-size: 16px; }
+}
+@media (max-width: 420px) {
+  .stats { grid-template-columns: minmax(0, 1fr); }
+  .eartag { width: 46px; height: 52px; font-size: 27px; }
+  .g8 button, .g8 span { font-size: 10.5px; }
+}
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <div>
+    <div class="eyebrow">imgpack &middot; lossless JPEG repacking</div>
+    <h1>The same JPEG, a fifth smaller, byte for byte</h1>
+    <p class="lede">A photo leaves the phone about 20% smaller. The server turns it back into the identical file: every byte and the checksum match, so whatever uses the photo later sees exactly what the camera wrote. This page shows how, on a real patch of one photo, running in your browser.</p>
+    <div class="stats">
+      <div class="stat"><b id="st-size">19.7%</b><span id="st-size-l">smaller than the JPEG, three test photos, fast level</span></div>
+      <div class="stat"><b id="st-speed">0.73&times;</b><span id="st-speed-l">of JPEG XL's time to unpack a photo, one thread</span></div>
+      <div class="stat"><b id="st-exact">98 / 98</b><span id="st-exact-l">test files restored byte for byte</span></div>
+    </div>
+  </div>
+  <figure class="fig" id="fig-live">
+    <p class="panel-title">Live run on a 320 &times; 320 pixel patch</p>
+    <canvas id="live" class="pick" width="640" height="640" role="img" aria-label="A patch of a photo, each 8 by 8 block tinted by how many bits the model saved against the JPEG's own coding. Click a block to select it."></canvas>
+    <div class="legend">
+      <span><span class="swatch" style="background: var(--tag)"></span>bits saved against the JPEG</span>
+      <span><span class="swatch" style="background: var(--worse)"></span>cost more than the JPEG</span>
+      <span><span class="swatch" style="background: transparent; border: 2px solid var(--ink)"></span>selected block</span>
+    </div>
+    <div class="readout">
+      <div>Blocks coded<b id="lv-blocks">1600 of 1600</b></div>
+      <div>Saved so far<b id="lv-save">13.6%</b></div>
+      <div>JPEG's own coding<b id="lv-jpeg">23,865 bytes</b></div>
+      <div>imgpack model<b id="lv-ours">20,612 bytes</b></div>
+    </div>
+    <div class="controls">
+      <button class="primary" id="lv-play" type="button">Replay from the first block</button>
+      <label for="lv-speed">Speed</label>
+      <select id="lv-speed"><option value="2">Slow</option><option value="8" selected>Normal</option><option value="40">Fast</option></select>
+    </div>
+    <figcaption>The model starts knowing nothing, so the first rows save little, and it learns as it goes. A patch this small ends near 14%; the three full test photos, with more to learn from and their colour channels, end at <span id="cap-full">19.7%</span>. Click any block to use it in the examples below.</figcaption>
+  </figure>
+</header>
+
+<section id="overview">
+  <figure class="fig">
+    <svg viewBox="0 0 1040 150" role="img" aria-label="On the phone the JPEG's Huffman coding is undone, each number is predicted and coded with rANS, and the smaller file is uploaded. On the server the steps run in reverse and a checksum confirms the identical JPEG.">
+      <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker></defs>
+      <text x="0" y="14">PHONE</text>
+      <rect x="0" y="24" width="150" height="44" rx="4" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="75" y="51" text-anchor="middle">JPEG file</text>
+      <line x1="150" y1="46" x2="196" y2="46" stroke="currentColor" stroke-width="1.5" marker-end="url(#ar)"/>
+      <rect x="200" y="24" width="170" height="44" rx="4" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="285" y="43" text-anchor="middle">1 undo Huffman</text><text x="285" y="59" text-anchor="middle">get the numbers</text>
+      <line x1="370" y1="46" x2="416" y2="46" stroke="currentColor" stroke-width="1.5" marker-end="url(#ar)"/>
+      <rect x="420" y="24" width="170" height="44" rx="4" fill="#f5b700" stroke="#1c1600" stroke-width="1.5"/><text x="505" y="43" text-anchor="middle" style="fill:#1c1600">2 predict each</text><text x="505" y="59" text-anchor="middle" style="fill:#1c1600">number</text>
+      <line x1="590" y1="46" x2="636" y2="46" stroke="currentColor" stroke-width="1.5" marker-end="url(#ar)"/>
+      <rect x="640" y="24" width="170" height="44" rx="4" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="725" y="43" text-anchor="middle">3 code the</text><text x="725" y="59" text-anchor="middle">surprises (rANS)</text>
+      <line x1="810" y1="46" x2="856" y2="46" stroke="currentColor" stroke-width="1.5" marker-end="url(#ar)"/>
+      <rect x="860" y="24" width="180" height="44" rx="4" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="950" y="43" text-anchor="middle">packed file</text><text x="950" y="59" text-anchor="middle">about 20% smaller</text>
+      <line x1="950" y1="68" x2="950" y2="100" stroke="currentColor" stroke-width="1.5" marker-end="url(#ar)"/><text x="960" y="89">upload</text>
+      <text x="0" y="96">SERVER</text>
+      <rect x="860" y="104" width="180" height="44" rx="4" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="950" y="131" text-anchor="middle">packed file</text>
+      <line x1="860" y1="126" x2="594" y2="126" stroke="currentColor" stroke-width="1.5" marker-end="url(#ar)"/><text x="727" y="118" text-anchor="middle">same model, run in reverse</text>
+      <rect x="420" y="104" width="170" height="44" rx="4" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="505" y="123" text-anchor="middle">4 re-apply Huffman</text><text x="505" y="139" text-anchor="middle">check the checksum</text>
+      <line x1="420" y1="126" x2="154" y2="126" stroke="currentColor" stroke-width="1.5" marker-end="url(#ar)"/>
+      <rect x="0" y="104" width="150" height="44" rx="4" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="75" y="123" text-anchor="middle">identical</text><text x="75" y="139" text-anchor="middle">JPEG file</text>
+    </svg>
+    <figcaption>The picture is never decoded to pixels and re-compressed. Only the last, lossless step of JPEG is swapped for a better one, and swapped back on the server.</figcaption>
+  </figure>
+</section>
+
+<section id="blocks">
+  <div class="head"><div class="eartag">01</div><h2>A JPEG is a grid of small numbers</h2></div>
+  <div class="cols">
+    <div class="prose">
+      <p>JPEG cuts the picture into blocks of 8 &times; 8 pixels. For each block it stores 64 numbers that say how much of each wave pattern the block contains. The top-left number is the block's average brightness, called DC. The others, called AC, describe finer and finer detail towards the bottom right.</p>
+      <p>The camera divides each number by a step size and rounds it. That rounding is where JPEG loses information, and it happens once, in the camera. What remains is a grid of small whole numbers, mostly zeros.</p>
+      <p><strong>imgpack never changes these numbers.</strong> It only changes how they are written down, so the picture cannot change.</p>
+    </div>
+    <div class="math">
+      <p class="panel-title">In symbols</p>
+      <div class="eq">F(u,v) = &frac14; C(u) C(v) &Sigma;<sub>x</sub> &Sigma;<sub>y</sub> f(x,y) cos((2x+1)u&pi;/16) cos((2y+1)v&pi;/16)</div>
+      <p>turns the 64 pixels f(x,y) of a block into 64 wave strengths F(u,v); C(0) = 1/&radic;2, otherwise 1.</p>
+      <div class="eq">stored(u,v) = round( F(u,v) / step(u,v) )</div>
+      <p>is the whole number the file keeps. For this photo the step is 6 for DC and up to 48 for the finest detail.</p>
+    </div>
+  </div>
+  <figure class="fig">
+    <div class="panels">
+      <div><p class="panel-title">Pick a block</p><canvas id="pick" class="pick" width="640" height="640" role="img" aria-label="The same photo patch. Click to select an 8 by 8 block."></canvas></div>
+      <div><p class="panel-title">Its 64 pixels, as decoded</p><canvas id="px" width="344" height="344" role="img" aria-label="The selected block's pixels, enlarged."></canvas></div>
+      <div><p class="panel-title">Its 64 stored numbers</p><div class="g8" id="g-stored"></div><p class="note" id="stored-note"></p></div>
+    </div>
+    <figcaption id="cap-block">Selected block.</figcaption>
+  </figure>
+</section>
+
+<section id="huffman">
+  <div class="head"><div class="eartag">02</div><h2>How JPEG writes them down</h2></div>
+  <div class="cols">
+    <div class="prose">
+      <p>JPEG reads the 64 numbers in a zigzag from coarse to fine. Each nonzero number is written in two parts: a code meaning &ldquo;this many zeros, then a number this big&rdquo;, followed by the number's own bits. The codes come from one fixed table, a Huffman table, used for the whole picture.</p>
+      <p>Two things are wasted. A code is at least one whole bit, even for an outcome that is almost certain. And the table never looks around: what the neighbouring block contains, or what was just written in this block, changes nothing.</p>
+    </div>
+    <div class="math">
+      <p class="panel-title">In symbols</p>
+      <div class="eq">ideal cost = &minus;log<sub>2</sub> p &nbsp;bits</div>
+      <p>for an outcome that has probability p (Shannon, 1948). Likely outcomes should cost almost nothing.</p>
+      <label for="p-slider">Probability of the outcome: <span class="num" id="p-val">90%</span></label>
+      <input type="range" id="p-slider" min="50" max="999" value="900" step="1">
+      <p>Ideal cost <span class="num" id="p-ideal">0.15</span> bits. A Huffman code cannot go below <span class="num">1</span> bit, so it pays <span class="num" id="p-waste">6.6</span> times too much here.</p>
+    </div>
+  </div>
+  <figure class="fig">
+    <div class="panels">
+      <div><p class="panel-title">What JPEG wrote for this block</p><div class="scroll"><table id="t-huff"><thead><tr><th>Read as</th><th class="r">Code bits</th><th class="r">Value bits</th><th class="r">Total</th></tr></thead><tbody></tbody></table></div></div>
+      <div><p class="panel-title">JPEG's bits on each number</p><div class="g8" id="g-jcost"></div><p class="note" id="jcost-note"></p></div>
+    </div>
+    <figcaption>Zeros cost nothing by themselves: they are folded into the code of the next nonzero number, and one &ldquo;end of block&rdquo; code covers the rest.</figcaption>
+  </figure>
+</section>
+
+<section id="predict">
+  <div class="head"><div class="eartag">03</div><h2>Predict first, then pay for the surprise</h2></div>
+  <div class="cols">
+    <div class="prose">
+      <p>imgpack replaces the fixed table with a model. Before each number is written, the model estimates how likely every outcome is, using what has already been written. A likely outcome then costs a fraction of a bit and a surprise costs more.</p>
+      <p>The unpacker runs the same model on the same history, so it reaches the same estimates without being told anything. Nothing extra is stored.</p>
+      <p>Each number is written in up to three parts: its <strong>size class</strong> (one of 16), the bits that pick the exact value inside the class, and its sign. The size class carries most of the predictable information, so it gets the most care.</p>
+    </div>
+    <div class="math">
+      <p class="panel-title">The 16 size classes</p>
+      <div class="eq">0 &middot; 1 &middot; 2 &middot; 3 &middot; 4&ndash;5 &middot; 6&ndash;7 &middot; 8&ndash;11 &middot; 12&ndash;15</div>
+      <div class="eq">16&ndash;23 &middot; 24&ndash;31 &middot; 32&ndash;47 &middot; 48&ndash;63 &middot; 64&ndash;127 &middot; 128&ndash;255 &middot; 256&ndash;511 &middot; 512&ndash;1023</div>
+      <p>Small values each get their own class because they are by far the most common. Large values share a class and a few extra bits say which one it is.</p>
+    </div>
+  </div>
+  <h3>A table that learns</h3>
+  <div class="cols">
+    <div class="prose">
+      <p>Every situation the model distinguishes owns a small table: one chance for each of the 16 classes. After a number is coded, its table moves towards what was just seen. The first sighting moves it halfway. Later sightings move it less and less, so the table settles on the long-run frequencies but can still drift if the picture changes.</p>
+      <p>Feed the table below yourself, or play it the size classes that one position of the block really takes across the patch.</p>
+    </div>
+    <div class="math">
+      <p class="panel-title">In symbols</p>
+      <div class="eq">c<sub>i</sub> &larr; c<sub>i</sub> + ( T<sub>i</sub>(s) &minus; c<sub>i</sub> ) / 2<sup>r</sup></div>
+      <p>The table holds cumulative chances c<sub>1</sub>&hellip;c<sub>15</sub> out of 32768. T(s) is the table that puts nearly all the chance on the class s just seen. The step 1/2<sup>r</sup> starts at 1/2 and shrinks to 1/128 after about 130 sightings. Only shifts and additions are used, so every phone and server computes the same numbers.</p>
+    </div>
+  </div>
+  <figure class="fig">
+    <div class="bars" id="sb-bars" role="img" aria-label="The table's current chance for each of the 16 size classes."></div>
+    <div class="barlabels" id="sb-labels"></div>
+    <div class="controls" id="sb-feed"></div>
+    <div class="controls">
+      <button class="primary" id="sb-play" type="button">Play real data from the patch</button>
+      <button id="sb-reset" type="button">Reset the table</button>
+    </div>
+    <div class="readout">
+      <div>Numbers seen<b id="sb-n">0</b></div>
+      <div>Next step size<b id="sb-r">1/2</b></div>
+      <div>Last outcome's chance<b id="sb-p">&ndash;</b></div>
+      <div>Its cost<b id="sb-c">&ndash;</b></div>
+    </div>
+    <figcaption>The table starts with small sizes likelier than large ones. &ldquo;Real data&rdquo; is the size class of the coefficient just right of and below the top-left corner, block after block.</figcaption>
+  </figure>
+</section>
+
+<section id="context">
+  <div class="head"><div class="eartag">04</div><h2>What the model looks at</h2></div>
+  <div class="cols">
+    <div class="prose">
+      <p>Which table is used depends on the <strong>context</strong>: facts that packer and unpacker both already know. For a number inside the block imgpack consults two tables and averages them.</p>
+      <ul class="plain">
+        <li>The first is chosen by the number's position, by how many nonzero numbers are still to come in this block, and by how large the same position was in the blocks above and to the left.</li>
+        <li>The second is chosen by the position and by the size classes of the numbers right beside it in this block, which were coded a moment ago.</li>
+      </ul>
+      <p>The block's count of nonzero numbers is coded first. Once that many have appeared, the rest are known to be zero and cost nothing.</p>
+      <p>A table that has never been used starts as a copy of a pooled table for the same context without the position, so it does not have to learn from nothing.</p>
+    </div>
+    <figure>
+      <svg viewBox="0 0 330 250" role="img" aria-label="The number being coded takes context from the same position in the block above and the block to the left, and from the numbers beside it in its own block.">
+        <rect x="120" y="10" width="90" height="90" fill="none" stroke="currentColor" stroke-width="1.2"/><text x="165" y="6" text-anchor="middle">block above</text>
+        <rect x="10" y="120" width="90" height="90" fill="none" stroke="currentColor" stroke-width="1.2"/><text x="55" y="226" text-anchor="middle">block to the left</text>
+        <rect x="120" y="120" width="90" height="90" fill="none" stroke="currentColor" stroke-width="2"/><text x="165" y="226" text-anchor="middle">this block</text>
+        <rect x="153.75" y="43.75" width="11.25" height="11.25" fill="none" stroke="currentColor" stroke-width="1.5"/>
+        <rect x="43.75" y="153.75" width="11.25" height="11.25" fill="none" stroke="currentColor" stroke-width="1.5"/>
+        <rect x="153.75" y="153.75" width="11.25" height="11.25" fill="#f5b700" stroke="#1c1600" stroke-width="1.5"/>
+        <rect x="142.5" y="153.75" width="11.25" height="11.25" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 2"/>
+        <rect x="153.75" y="142.5" width="11.25" height="11.25" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 2"/>
+        <line x1="159" y1="58" x2="159" y2="138" stroke="currentColor" stroke-width="1" marker-end="url(#ar)"/>
+        <line x1="58" y1="159" x2="138" y2="159" stroke="currentColor" stroke-width="1" marker-end="url(#ar)"/>
+        <text x="222" y="52">same position,</text><text x="222" y="66">one block up</text>
+        <text x="222" y="150">numbers beside it</text><text x="222" y="164">(dashed) and how</text><text x="222" y="178">many are left</text>
+      </svg>
+      <figcaption>Everything the model consults was written earlier, so the unpacker has it too.</figcaption>
+    </figure>
+  </div>
+  <figure class="fig">
+    <div class="panels">
+      <div><p class="panel-title">imgpack's bits on each number &middot; click one</p><div class="g8" id="g-ocost"></div><p class="note" id="ocost-note"></p></div>
+      <div>
+        <p class="panel-title" id="ctx-title">The model's chances for the selected number</p>
+        <div class="bars" id="ctx-bars" role="img" aria-label="Predicted chance of each size class for the selected number; the class that occurred is highlighted."></div>
+        <div class="barlabels" id="ctx-labels"></div>
+        <p class="note" id="ctx-text" style="margin-top: 10px"></p>
+      </div>
+      <div>
+        <p class="cmp-head">This number</p>
+        <div class="hbar"><span>JPEG</span><i id="c-j"></i><span id="c-jv"></span></div>
+        <div class="hbar"><span>imgpack</span><i class="us" id="c-o"></i><span id="c-ov"></span></div>
+        <p class="cmp-head">This block</p>
+        <div class="hbar"><span>JPEG</span><i id="b-j"></i><span id="b-jv"></span></div>
+        <div class="hbar"><span>imgpack</span><i class="us" id="b-o"></i><span id="b-ov"></span></div>
+        <p class="note" id="blk-text"></p>
+      </div>
+    </div>
+    <figcaption>A zero that the model had to code still costs a little; a zero after the count ran out costs nothing. JPEG charges for a run of zeros on the nonzero number that ends it, so compare whole blocks rather than single cells.</figcaption>
+  </figure>
+</section>
+
+<section id="edges">
+  <div class="head"><div class="eartag">05</div><h2>Edges: let the neighbour predict the number</h2></div>
+  <div class="cols">
+    <div class="prose">
+      <p>The top row and the left column of a block describe how brightness varies along one direction only. The neighbouring block has already shown what the pixels look like along the shared border, and a photo rarely jumps exactly at a block border.</p>
+      <p>So imgpack asks: which value of this number would make my first row of pixels continue the neighbour's last row? Everything else in that equation is already known, which leaves one unknown. The answer is a full prediction, sign included.</p>
+      <p>The prediction is rough, and it is used as context: its size tells the model how large a value to expect, and the sign is coded as &ldquo;agrees with the prediction&rdquo; or not. The DC number is predicted the same way, as the value that makes the block's border rows match its neighbours' on average, and only the miss is coded.</p>
+    </div>
+    <div class="math">
+      <p class="panel-title">In symbols</p>
+      <p>The first pixel row of a block, written as waves along the row, has strengths</p>
+      <div class="eq">b(k) = &Sigma;<sub>v</sub> w<sub>v</sub> D(v,k), &nbsp; w<sub>0</sub> = 1, &nbsp; w<sub>v</sub> = &radic;2 cos(v&pi;/16)</div>
+      <p>where D = stored &times; step. The neighbour's last row gives a(k) the same way, with alternating signs. Setting b(k) = a(k) and solving for the one unknown:</p>
+      <div class="eq">D(0,k) &asymp; a(k) &minus; &Sigma;<sub>v&ge;1</sub> w<sub>v</sub> D(v,k)</div>
+      <p>This is Lakhani's edge prediction, as used in Dropbox's Lepton.</p>
+    </div>
+  </div>
+  <figure class="fig">
+    <div class="panels">
+      <div><p class="panel-title">Top row of the selected block</p><div class="scroll"><table id="t-row"><thead><tr><th>Position</th><th class="r">Predicted</th><th class="r">Stored</th><th>Sign</th></tr></thead><tbody></tbody></table></div></div>
+      <div><p class="panel-title">Left column of the selected block</p><div class="scroll"><table id="t-col"><thead><tr><th>Position</th><th class="r">Predicted</th><th class="r">Stored</th><th>Sign</th></tr></thead><tbody></tbody></table></div></div>
+      <div><p class="panel-title">Across the whole patch</p><p id="edge-stats" class="note" style="font-size: 15.5px; color: var(--ink)"></p></div>
+    </div>
+    <figcaption>Blocks in the first row or first column of the patch have no neighbour on that side, so they get no prediction there.</figcaption>
+  </figure>
+</section>
+
+<section id="rans">
+  <div class="head"><div class="eartag">06</div><h2>From chances to bytes</h2></div>
+  <div class="cols">
+    <div class="prose">
+      <p>The model produces chances. A coder turns them into bytes at close to the ideal cost. The fast level uses a coder called rANS, in which the whole message lives inside one whole number, the state x.</p>
+      <p>Writing an outcome with chance f out of M makes x grow by a factor of about M / f. A likely outcome barely moves it, a rare one moves it a lot. When x gets too large, its lowest digits are written to the file. Reading works backwards: the outcome is read off the low digits of x, x shrinks again, and digits are pulled back in from the file when it gets too small.</p>
+      <p>Reading is the cheap direction. It takes one multiplication and no division, and finding the outcome is 16 comparisons done in one go. That is why unpacking is fast. The price is that rANS reads in the reverse order of writing, so the packer keeps a run of blocks in memory and writes it out back to front.</p>
+    </div>
+    <div class="math">
+      <p class="panel-title">In symbols</p>
+      <div class="eq">write: &nbsp; x &larr; &lfloor;x / f&rfloor; &middot; M + start + (x mod f)</div>
+      <div class="eq">read: &nbsp; slot = x mod M &rarr; outcome whose range holds slot</div>
+      <div class="eq">&nbsp; &nbsp; &nbsp; &nbsp; x &larr; f &middot; &lfloor;x / M&rfloor; + slot &minus; start</div>
+      <p>Each outcome owns the range [start, start + f) of the M slots. The two lines undo each other exactly. In imgpack M = 32768, x stays between 65,536 and 4.3 billion, and 16 bits move at a time. The toy below uses M = 16 and moves 4 bits at a time so the numbers stay readable.</p>
+    </div>
+  </div>
+  <figure class="fig">
+    <div class="controls">
+      <span class="note">Message:</span> <b class="num" id="ra-msg" style="font-size: 20px; letter-spacing: 0.12em"></b>
+    </div>
+    <div class="controls" id="ra-keys"></div>
+    <div class="panels" style="margin-top: 14px">
+      <div><p class="panel-title">Writing, last letter first</p><div class="scroll"><table id="t-enc"><thead><tr><th>Letter</th><th class="r">Chance</th><th class="r">x before</th><th>Digits out</th><th class="r">x after</th></tr></thead><tbody></tbody></table></div></div>
+      <div><p class="panel-title">Reading, first letter first</p><div class="scroll"><table id="t-dec"><thead><tr><th class="r">x</th><th class="r">Slot</th><th>Letter</th><th>Digits in</th><th class="r">x after</th></tr></thead><tbody></tbody></table></div></div>
+    </div>
+    <p class="note" id="ra-sum" style="margin-top: 12px; font-size: 15.5px; color: var(--ink)"></p>
+    <figcaption>Letters and their chances out of 16: A 8, B 4, C 3, D 1. The reader ends at x = 16, exactly where the writer began, which doubles as a check that nothing was damaged. imgpack runs three such states side by side so the processor can work on neighbouring numbers at the same time.</figcaption>
+  </figure>
+</section>
+
+<section id="exact">
+  <div class="head"><div class="eartag">07</div><h2>Getting the identical file back</h2></div>
+  <div class="cols">
+    <div class="prose">
+      <p>Identical means every byte, including the parts of a JPEG that carry no picture. imgpack handles each of them explicitly.</p>
+      <ul class="plain">
+        <li>The JPEG's header (tables, EXIF, anything else) is copied into the packed file unchanged.</li>
+        <li>The numbers are restored exactly, because packer and unpacker run one model in whole-number arithmetic that gives the same result on every processor.</li>
+        <li>The server re-applies the file's own Huffman tables to the numbers. Before trusting this, the packer does it on the phone and compares the result with the original scan, bit for bit.</li>
+        <li>A checksum (CRC-32) of the original file travels in the packed file and is verified after unpacking.</li>
+        <li>Anything that would not come back exactly is stored unchanged instead: progressive JPEGs, damaged files, files that are not JPEGs. Every input therefore round-trips.</li>
+      </ul>
+    </div>
+    <div class="callout prose">
+      <h3>How this was checked</h3>
+      <p id="checks-text">98 test files of many JPEG flavours restore byte for byte at both levels, with memory-error and data-race detectors watching. 348 deliberately damaged packed files and 720 forced out-of-memory failures produced no crash and no wrong file. Packed bytes are identical on 64-bit ARM, x86-64, a plain C build and an Android emulator.</p>
+    </div>
+  </div>
+</section>
+
+<section id="speed">
+  <div class="head"><div class="eartag">08</div><h2>Speed: bands and cores</h2></div>
+  <div class="cols">
+    <div class="prose">
+      <p>The image is cut into horizontal bands and each band is coded on its own, with its own tables, so each can run on a separate processor core. At the fast level a 3-megapixel photo gets 2 bands, a 12-megapixel photo 4, and very large images up to 16.</p>
+      <p>The number of bands depends only on the image size, never on the device. A phone with eight cores and a server with two produce and accept the same bytes.</p>
+      <p>There are two levels. <strong>Fast</strong> is everything on this page. <strong>Max</strong> codes every decision as a single bit and blends about ten estimates for each; its files are about 3% smaller and it takes about ten times longer.</p>
+    </div>
+    <figure>
+      <svg viewBox="0 0 320 210" role="img" aria-label="An image split into four horizontal bands, each handled by its own processor core.">
+        <rect x="10" y="10" width="170" height="190" fill="none" stroke="currentColor" stroke-width="1.5"/>
+        <line x1="10" y1="57.5" x2="180" y2="57.5" stroke="currentColor" stroke-dasharray="4 3"/><line x1="10" y1="105" x2="180" y2="105" stroke="currentColor" stroke-dasharray="4 3"/><line x1="10" y1="152.5" x2="180" y2="152.5" stroke="currentColor" stroke-dasharray="4 3"/>
+        <text x="95" y="38" text-anchor="middle">band 1</text><text x="95" y="85" text-anchor="middle">band 2</text><text x="95" y="133" text-anchor="middle">band 3</text><text x="95" y="180" text-anchor="middle">band 4</text>
+        <line x1="184" y1="34" x2="228" y2="34" stroke="currentColor" marker-end="url(#ar)"/><line x1="184" y1="81" x2="228" y2="81" stroke="currentColor" marker-end="url(#ar)"/><line x1="184" y1="129" x2="228" y2="129" stroke="currentColor" marker-end="url(#ar)"/><line x1="184" y1="176" x2="228" y2="176" stroke="currentColor" marker-end="url(#ar)"/>
+        <rect x="232" y="20" width="78" height="28" rx="3" fill="#f5b700" stroke="#1c1600"/><text x="271" y="39" text-anchor="middle" style="fill:#1c1600">core 1</text>
+        <rect x="232" y="67" width="78" height="28" rx="3" fill="#f5b700" stroke="#1c1600"/><text x="271" y="86" text-anchor="middle" style="fill:#1c1600">core 2</text>
+        <rect x="232" y="115" width="78" height="28" rx="3" fill="#f5b700" stroke="#1c1600"/><text x="271" y="134" text-anchor="middle" style="fill:#1c1600">core 3</text>
+        <rect x="232" y="162" width="78" height="28" rx="3" fill="#f5b700" stroke="#1c1600"/><text x="271" y="181" text-anchor="middle" style="fill:#1c1600">core 4</text>
+      </svg>
+      <figcaption>Each band starts with fresh tables, which costs a little size and buys the parallel speed.</figcaption>
+    </figure>
+  </div>
+  <figure class="fig">
+    <div class="panels">
+      <div><p class="panel-title">File size, three test photos (KB)</p><div id="m-size"></div></div>
+      <div><p class="panel-title">Unpack time, one thread (ms)</p><div id="m-un1"></div></div>
+      <div><p class="panel-title">Unpack time, all cores (ms)</p><div id="m-unall"></div></div>
+    </div>
+    <figcaption id="m-cap">Measured on an Apple-silicon Mac that was busy with other work, best of 12 runs. The 3 MP figures are the average of the three test photos; the 12 MP image is a simulated camera-size file. JPEG XL is version 0.11.1 in its lossless JPEG mode. Not yet measured on a phone.</figcaption>
+  </figure>
+</section>
+
+<section id="limits">
+  <div class="head"><div class="eartag">09</div><h2>What it cannot do</h2></div>
+  <div class="prose">
+    <ul class="plain">
+      <li><strong>About 20% is near the ceiling.</strong> Roughly 40% of a packed file is signs and low-order bits that nothing tried so far can predict. Going further means changing the picture, which a lossless requirement rules out.</li>
+      <li><strong>Ordinary (baseline) JPEGs only.</strong> Progressive JPEGs are stored unchanged, so they travel safely and gain nothing.</li>
+      <li><strong>Both ends need the library.</strong> A packed file is not a picture any viewer can open until the server unpacks it.</li>
+      <li><strong>Not yet run on a real phone or on camera originals.</strong> It has run on an Android emulator and on test photos of 3 megapixels; phone timings and full-resolution camera files are still to be measured.</li>
+    </ul>
+  </div>
+</section>
+
+<footer>
+  <p>The live figures on this page run the library's fast-level model on the brightness channel of the patch and add up ideal bit costs instead of writing bytes. The real library writes 20,636 bytes for this patch; this page computes 20,612, the difference being the coder's small overhead.</p>
+</footer>
+
+</div>
+<script src="model.js"></script>
+<script src="explainer.js"></script>
+</body>
+</html>

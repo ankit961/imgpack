@@ -1,0 +1,17 @@
+# build outputs
+/imgpack
+*.o
+*.a
+*.so
+*.dSYM/
+build/
+.cxx/
+
+# packed files and scratch output
+*.imp
+__pycache__/
+
+# editor and OS files
+.DS_Store
+.idea/
+.vscode/
