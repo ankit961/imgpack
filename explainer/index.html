@@ -422,7 +422,7 @@ footer p { max-width: 90ch; }
         <li>The numbers are restored exactly, because packer and unpacker run one model in whole-number arithmetic that gives the same result on every processor.</li>
         <li>The server re-applies the file's own Huffman tables to the numbers. Before trusting this, the packer does it on the phone and compares the result with the original scan, bit for bit.</li>
         <li>A checksum (CRC-32) of the original file travels in the packed file and is verified after unpacking.</li>
-        <li>Anything that would not come back exactly is stored unchanged instead: progressive JPEGs, damaged files, files that are not JPEGs. Every input therefore round-trips.</li>
+        <li>Anything that would not come back exactly is stored unchanged instead: progressive JPEGs, damaged files, files in other formats. Every input therefore round-trips. (PNG files are repacked too, by a different method that this page does not cover.)</li>
       </ul>
     </div>
     <div class="callout prose">
@@ -469,7 +469,7 @@ footer p { max-width: 90ch; }
   <div class="prose">
     <ul class="plain">
       <li><strong>About 20% is near the ceiling.</strong> Roughly 40% of a packed file is signs and low-order bits that nothing tried so far can predict. Going further means changing the picture, which a lossless requirement rules out.</li>
-      <li><strong>Ordinary (baseline) JPEGs only.</strong> Progressive JPEGs are stored unchanged, so they travel safely and gain nothing.</li>
+      <li><strong>Ordinary (baseline) JPEGs only.</strong> Progressive JPEGs are stored unchanged, so they travel safely and gain nothing. PNGs are repacked by a separate method, described in the repository's algorithm document.</li>
       <li><strong>Both ends need the library.</strong> A packed file is not a picture any viewer can open until the server unpacks it.</li>
       <li><strong>Not yet run on a real phone or on camera originals.</strong> It has run on an Android emulator and on test photos of 3 megapixels; phone timings and full-resolution camera files are still to be measured.</li>
     </ul>

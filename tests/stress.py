@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Stress test for imgpack: many JPEG flavours built from a few photos, exact restore, a sanitizer
-build, damaged packed files, and a size comparison with JPEG XL.
+"""Stress test for imgpack's JPEG support: many JPEG flavours built from a few photos, exact
+restore, a sanitizer build, damaged packed files, and a size comparison with JPEG XL.
+(stress_png.py does the same for PNG.)
 
 usage: stress.py PHOTO_DIR WORK_DIR RELEASE_EXE SANITIZER_EXE [SAMPLE_DIR]
 
@@ -69,7 +70,7 @@ def photo_variants(k):
         for wh in ('1x1', '7x5', '8x8', '17x13', '33x9', '250x3'):
             out.append(('tiny / odd sizes', f'crop {wh}', sh(['magick', j, '-gravity', 'center', '-crop', f'{wh}+0+0', '+repage', '-quality', '88', 'jpg:-']).stdout))
         out += [('must fall back to storing', name, v) for name, v in [('empty file', b''), ('one byte', b'\xff'), ('just SOI', b'\xff\xd8\xff'),
-                ('PNG file', sh(['magick', j, '-resize', '96x96', 'png:-']).stdout), ('random 100 KB', os.urandom(100_000))]]
+                ('GIF file', sh(['magick', j, '-resize', '96x96', 'gif:-']).stdout), ('random 100 KB', os.urandom(100_000))]]
     return out
 def sample_variants(p):
     f = os.path.basename(p)

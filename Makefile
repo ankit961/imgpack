@@ -12,11 +12,11 @@ libimgpack.a: imgpack.c imgpack.h
 	$(CC) $(CFLAGS) -c -o imgpack.o imgpack.c
 	$(AR) rcs $@ imgpack.o
 
-# make check PHOTOS=/path/to/jpegs    packs, restores and compares every JPEG in the folder
+# make check PHOTOS=/path/to/images    packs, restores and compares every JPEG and PNG in the folder
 check: imgpack
 	./check_folder.sh $(PHOTOS)
 
-# make test PHOTOS=/path/to/jpegs [SAMPLES=/path/to/other/images]    the full stress suite, both levels
+# make test PHOTOS=/path/to/jpegs [SAMPLES=/path/to/other/images]    the full stress suite, JPEG and PNG, both levels
 test:
 	tests/run_all.sh $(PHOTOS) $(SAMPLES)
 

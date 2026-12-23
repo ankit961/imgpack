@@ -1,9 +1,9 @@
-/* imgpack.c -- lossless JPEG repacker
+/* imgpack.c -- lossless repacker for JPEG and PNG files
  *
- * Makes a baseline JPEG smaller and gives back the identical file, byte for byte.
+ * Makes a baseline JPEG or a PNG smaller and gives back the identical file, byte for byte.
  * See imgpack.h for the API.
  *
- * How it works
+ * How it works (JPEG; the PNG part has its own description further down)
  *   1. Undo the JPEG's Huffman coding to get the quantized DCT coefficients.
  *   2. Split the image into horizontal bands. Each band is coded on its own, so bands run
  *      on separate threads. The number of bands depends only on the image size and the level,
@@ -21,9 +21,14 @@
  *              and two correction maps, and coded by a binary arithmetic coder.
  *   4. The decoder mirrors this, then re-applies the original Huffman tables, again one
  *      band per thread, and checks a CRC-32 of the whole file.
- *   Files it cannot rebuild exactly (progressive or arithmetic JPEG, damaged scans, non-JPEG
+ *   Files it cannot rebuild exactly (progressive or arithmetic JPEG, damaged scans, other
  *   data) are stored unchanged, so every input round-trips. A second JPEG appended to the
  *   first (gain map, depth map) is repacked too.
+ *
+ * PNG: the deflate layer is undone, the pixels are coded with a pixel model and the same coder as
+ * the fast JPEG level, and the unpacker redoes the deflate step exactly as the original program
+ * did it (see "PNG" below). Both levels use the same coding for PNG; IMGPACK_MAX tries all three
+ * ways of describing the deflate stream instead of choosing by rule of thumb.
  *
  * The ideas are established ones, combined: block-edge prediction and band threading as in
  * Dropbox's Lepton (after Lakhani), context mixing as in the PAQ/lpaq family, adaptive
@@ -43,6 +48,7 @@
  *            u8 flags (bit 0: pad bit used before restart markers, bits 1-2: level), u8 number of bands,
  *            per band: u32 coded length, u8 bits already used in the band's first scan byte, u8 those bits,
  *            then the coded bands (max level: one arithmetic-coded stream each; fast level: see there)
+ *   chunk 2: a PNG (layout at "PNG: the chunk")
  *
  * The switches below (MIX2, GRAD, ...) each turn one modelling idea of the max level on or
  * off at build time, e.g. -DGRAD=0, so its effect can be measured.
@@ -292,6 +298,7 @@ static int squash_calc(int d)
   return (t[d] * (128 - w) + t[d + 1] * w + 64) >> 7;
 }
 
+static void png_tables(void);
 static void init_tables(void)
 {
   int pi = 0;
@@ -335,6 +342,7 @@ static void init_tables(void)
   for (int n = 0; n < 128; n++) for (int i = 0; i < 8; i++) RTV[n][i] = (i16)-(int)RT[n];
 #endif
   for (int sy = 0; sy < 16; sy++) { for (int i = 0; i < 15; i++) TG[sy][i] = (i16)(i + 1 <= sy ? i + 1 : 32768 - 16 + i + 1); TG[sy][15] = 0; }
+  png_tables();
 #if IMGPACK_RECIP
   RCP[0] = 0; RCP[1] = 0xFFFFFFFFu;
   for (u32 f = 2; f <= PTOT; f++) RCP[f] = (u32)(((u64)1 << 32) / f);
@@ -1793,6 +1801,1904 @@ static int bands_result(const Band *bands, int nb)
   return rc;
 }
 
+/* ====================================================================================================
+   PNG
+   A PNG holds its pixels as rows of bytes, each row run through one of five simple filters, and the result
+   compressed with deflate (zlib). To repack one, the deflate layer is undone and the pixels are coded with
+   a model made for pixels. To get the identical file back, the unpacker must redo the deflate step exactly
+   as the original program did it: the same literals and matches (the tokens), cut into the same blocks with
+   the same code lengths. Three ways to record the tokens, and the packer keeps the smallest result:
+     A  the compressor's own choices are recomputed from the pixels. If the PNG was written with zlib (most are),
+        the recipe is a few bytes: level, strategy, memory level, window. The same is done for miniz at its
+        fastest setting, which browsers use. Places where the stream differs from what the compressor would
+        have done are listed as corrections.
+     C  for a stream from another compressor: every pixel is coded as in A, and each token is described against
+        a search of the data that both sides run (nearly always "the longest match found, at full length").
+     B  the tokens are coded as they are, and only the literal bytes go through the pixel model. Best where
+        copying beats predicting: drawings, screenshots.
+   The packer rebuilds the compressed stream from the recorded tokens and compares it with the original
+   before it accepts any of this; a PNG that cannot be reproduced is stored unchanged.
+   ==================================================================================================== */
+
+#ifndef PNG_MAX_FILT
+#define PNG_MAX_FILT ((size_t)1 << 29)      /* PNGs with more filtered bytes than this are stored unchanged (about 170 megapixels of 8-bit RGB) */
+#endif
+#ifndef PNG_BAND_BYTES
+#define PNG_BAND_BYTES ((size_t)2 << 20)    /* mode A: give each band (and thread) at least this many filtered bytes */
+#endif
+#define ZPAD 320                            /* spare bytes after the filtered data: zlib's match search looks up to 258 bytes past the end */
+
+typedef struct {
+  u32 w, h; int depth, ctype, interlace, chans, bpp;       /* bpp: bytes per filter unit, at least 1 */
+  size_t idat_first, idat_end, used;                        /* offsets: the first IDAT chunk, the byte after the last one, the byte after IEND */
+  size_t zlen, nfilt;                                       /* compressed and filtered sizes */
+  u32 nidat, idat_size; int idat_even;                      /* IDAT chunks: how many, the size of the first, whether all but the last have that size */
+} Png;
+
+static u32 be32(const u8 *p) { return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3]; }
+static void buf_be32(Buf *b, u32 v) { buf_put(b, (u8)(v >> 24)); buf_put(b, (u8)(v >> 16)); buf_put(b, (u8)(v >> 8)); buf_put(b, (u8)v); }
+static void buf_var(Buf *b, u32 v) { while (v >= 128) { buf_put(b, (u8)(v | 128)); v >>= 7; } buf_put(b, (u8)v); }
+static int rd_var(const u8 **p, const u8 *end, u32 *v)      /* 0 if the number runs past end */
+{
+  u32 r = 0;
+  for (int s = 0; s < 35; s += 7) {
+    if (*p >= end) return 0;
+    const u8 c = *(*p)++;
+    r |= (u32)(c & 127) << s;
+    if (!(c & 128)) { *v = r; return 1; }
+  }
+  return 0;
+}
+
+static const u8 A7X0[7] = { 0, 4, 0, 2, 0, 1, 0 }, A7DX[7] = { 8, 8, 4, 4, 2, 2, 1 }, A7Y0[7] = { 0, 0, 4, 0, 2, 0, 1 }, A7DY[7] = { 8, 8, 8, 4, 4, 2, 2 };
+
+static void png_pass_size(const Png *g, int pass, u32 *pw, u32 *ph)
+{
+  if (!g->interlace) { *pw = g->w; *ph = g->h; return; }
+  *pw = g->w > A7X0[pass] ? (g->w - A7X0[pass] + A7DX[pass] - 1) / A7DX[pass] : 0;
+  *ph = g->h > A7Y0[pass] ? (g->h - A7Y0[pass] + A7DY[pass] - 1) / A7DY[pass] : 0;
+}
+
+/* The 13 bytes of an IHDR chunk. Fills in the geometry and the number of filtered bytes; 0 if the header is not valid. */
+static int png_ihdr(const u8 *h, Png *g)
+{
+  g->w = be32(h); g->h = be32(h + 4); g->depth = h[8]; g->ctype = h[9]; g->interlace = h[12];
+  if (!g->w || !g->h || g->w > 0x7FFFFFFFu || g->h > 0x7FFFFFFFu || h[10] || h[11] || g->interlace > 1) return 0;
+  const int dd = g->depth, ct = g->ctype;
+  if (!((ct == 0 && (dd == 1 || dd == 2 || dd == 4 || dd == 8 || dd == 16)) || (ct == 3 && (dd == 1 || dd == 2 || dd == 4 || dd == 8))
+        || ((ct == 2 || ct == 4 || ct == 6) && (dd == 8 || dd == 16)))) return 0;
+  g->chans = ct == 0 || ct == 3 ? 1 : (ct == 2 ? 3 : (ct == 4 ? 2 : 4));
+  g->bpp = g->chans * dd >= 8 ? g->chans * dd / 8 : 1;
+  u64 tot = 0;
+  for (int ps = 0; ps < (g->interlace ? 7 : 1); ps++) {
+    u32 pw, ph; png_pass_size(g, ps, &pw, &ph);
+    if (!pw || !ph) continue;
+    tot += (u64)ph * (1 + ((u64)pw * (u64)g->chans * (u64)dd + 7) / 8);
+    if (tot > 0x7FFFFFF0u) return 0;
+  }
+  g->nfilt = (size_t)tot;
+  return 1;
+}
+
+/* Walks the chunks of the PNG at d. 0 unless it is a complete, well-formed PNG whose IDAT chunks have correct checksums. */
+static int png_parse(const u8 *d, size_t n, Png *g)
+{
+  static const u8 sig[8] = { 0x89, 'P', 'N', 'G', 13, 10, 26, 10 };
+  memset(g, 0, sizeof *g);
+  if (n < 8 + 25 + 12 || memcmp(d, sig, 8)) return 0;
+  size_t p = 8; int state = 0;                              /* 0 before the IDAT chunks, 1 in them, 2 after */
+  g->idat_even = 1;
+  u32 last = 0;
+  for (;;) {
+    if (n - p < 12) return 0;
+    const u32 len = be32(d + p); const u8 *t = d + p + 4;
+    if (len > 0x7FFFFFFFu || n - p - 12 < len) return 0;
+    if (p == 8) {
+      if (memcmp(t, "IHDR", 4) || len != 13 || !png_ihdr(d + p + 8, g)) return 0;
+    } else if (!memcmp(t, "IDAT", 4)) {
+      if (state == 2) return 0;
+      if (be32(d + p + 8 + len) != crc32(t, 4 + (size_t)len)) return 0;
+      if (state == 0) { g->idat_first = p; g->idat_size = len; state = 1; }
+      else if (last != g->idat_size) g->idat_even = 0;        /* a chunk before this one had another size */
+      last = len;
+      g->zlen += len; g->idat_end = p + 12 + len; g->nidat++;
+      if (g->zlen > 0x7FFFFFF0u) return 0;
+    } else {
+      if (state == 1) state = 2;
+      if (!memcmp(t, "IEND", 4)) { if (state != 2 || len) return 0; g->used = p + 12; break; }
+    }
+    p += 12 + (size_t)len;
+  }
+  return g->zlen >= 6;
+}
+
+/* The scanlines in stream order. */
+typedef struct { int pass; u32 y, ph; size_t rb, pos; } PRow;      /* y: row within its pass; rb: bytes after the filter byte; pos: where the row starts */
+static int prow_seek(const Png *g, PRow *r)
+{
+  for (; r->pass < (g->interlace ? 7 : 1); r->pass++) {
+    u32 pw, ph; png_pass_size(g, r->pass, &pw, &ph);
+    if (pw && ph) { r->y = 0; r->ph = ph; r->rb = (size_t)(((u64)pw * (u64)g->chans * (u64)g->depth + 7) / 8); return 1; }
+  }
+  return 0;
+}
+static int prow_first(const Png *g, PRow *r) { memset(r, 0, sizeof *r); return prow_seek(g, r); }
+static int prow_next(const Png *g, PRow *r)
+{
+  r->pos += r->rb + 1;
+  if (++r->y < r->ph) return 1;
+  r->pass++;
+  return prow_seek(g, r);
+}
+
+FINL int png_paeth(int a, int b, int c)
+{
+  const int p = a + b - c, pa = iabs(p - a), pb = iabs(p - b), pc = iabs(p - c);
+  return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+}
+FINL int png_fpred(int ft, int a, int b, int c) { return ft == 1 ? a : (ft == 2 ? b : (ft == 3 ? (a + b) >> 1 : (ft == 4 ? png_paeth(a, b, c) : 0))); }
+
+/* One row, filtered bytes to pixel bytes (dir 0) or back (dir 1). Both rows start with the filter byte; up is the pixel row above or NULL. */
+static void png_row_filter(u8 *dst, const u8 *src, const u8 *u, const u8 *up, size_t rb, int bpp, int dir)
+{
+  /* u: the pixel bytes of this row (dst when unfiltering, src when filtering) */
+  const int ft = src[0];
+  dst[0] = (u8)ft;
+  for (size_t x = 1; x <= rb; x++) {
+    const int a = x > (size_t)bpp ? u[x - bpp] : 0, b = up ? up[x] : 0, c = (up && x > (size_t)bpp) ? up[x - bpp] : 0;
+    const int pr = png_fpred(ft, a, b, c);
+    dst[x] = (u8)(dir ? src[x] - pr : src[x] + pr);
+  }
+}
+
+/* ---------- deflate: tables ---------- */
+static const u16 ZLB[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+static const u8 ZLX[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+static const u16 ZDB[30] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+static const u8 ZDX[30] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+static const u8 ZBX[19] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7 };
+static const u8 ZCLO[19] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+static u8 ZLC[259];                         /* match length to length code 0..28 */
+static u8 ZSL[288], ZSD[30];                /* code lengths of the fixed trees */
+static u8 PEQ[768], PRC[129];               /* pixel model: energy bucket, residual size class */
+
+static void png_tables(void)
+{
+  for (int c = 0; c < 29; c++) for (int l = ZLB[c]; l < ZLB[c] + (1 << ZLX[c]) && l <= 258; l++) ZLC[l] = (u8)c;
+  for (int i = 0; i < 288; i++) ZSL[i] = (u8)(i < 144 ? 8 : (i < 256 ? 9 : (i < 280 ? 7 : 8)));
+  for (int i = 0; i < 30; i++) ZSD[i] = 5;
+  for (int e = 0; e < 768; e++) { const int bl = bitlen((u32)e); PEQ[e] = (u8)(e < 4 ? e : imin(bl * 2 + ((e >> (bl - 2)) & 1), 23)); }
+  for (int a = 0; a <= 128; a++) { const int e = bitlen((u32)a); PRC[a] = (u8)(a < 4 ? a : (e <= 6 ? 4 + 2 * (e - 3) + ((a >> (e - 2)) & 1) : 5 + e)); }
+}
+FINL int zdcode(u32 dist) { const u32 d = dist - 1; if (d < 4) return (int)d; const int b = bitlen(d) - 1; return 2 * b + (int)((d >> (b - 1)) & 1); }
+
+/* ---------- deflate: the token list ----------
+   One byte for a literal (0), three for a match: length - 2 (255 stands for 257 and 258), then distance - 1 in 15 bits
+   with the top bit telling 258 from 257. A token never takes more bytes than the data it covers. */
+FINL size_t tok_put(u8 *t, u32 len, u32 dist)
+{
+  if (!len) { t[0] = 0; return 1; }
+  const u32 v = (dist - 1) | (len == 258 ? 0x8000u : 0);
+  t[0] = (u8)(len >= 257 ? 255 : len - 2); t[1] = (u8)v; t[2] = (u8)(v >> 8);
+  return 3;
+}
+FINL size_t tok_get(const u8 *t, u32 *len, u32 *dist)
+{
+  if (!t[0]) { *len = 0; *dist = 0; return 1; }
+  const u32 v = (u32)t[1] | ((u32)t[2] << 8);
+  *len = t[0] == 255 ? 257 + (v >> 15) : (u32)t[0] + 2;
+  *dist = (v & 0x7FFF) + 1;
+  return 3;
+}
+
+enum { ZK_STORED = 0, ZK_FIXED = 1, ZK_DYN = 2, ZK_RAW = 3, ZK_AUTO = 4 };   /* how a block is written: stored, fixed codes, zlib's own codes, codes read from kept header bits, zlib's choice of fixed or own */
+typedef struct {
+  u32 start, len;               /* the filtered bytes it covers */
+  u32 ntok; size_t toff;        /* its tokens: how many, where they start in the token list */
+  u8 type, kind, padv, autok;   /* type as found in the stream; kind as it will be written; padv: the bits skipped before a stored block's length; autok: what ZK_AUTO would pick */
+  u8 piece;                     /* miniz streams: the compressor began a new piece of input with this block (see zemu) */
+  size_t sbit, hbit; u32 hlen;  /* packing: where the block starts in the stream, in bits; dynamic block: where its code-length header sits, and how long it is */
+  const u8 *hraw;               /* ZK_RAW: those header bits, packed */
+} ZBlk;
+
+/* ---------- inflate that records the stream's tokens and blocks ---------- */
+typedef struct {
+  u8 *F; size_t n;                                           /* the filtered bytes, with ZPAD spare bytes after them */
+  u8 *tok; size_t tlen; u32 ntok;                            /* every token; the bytes of a stored block count as literals */
+  ZBlk *b; size_t nb, capb;
+  size_t nmatch; int alld1, nstored;                         /* matches in all; whether every distance is 1; stored blocks */
+  int endpad; u8 zhdr[2];
+} ZParse;
+static void zparse_free(ZParse *ps) { free(ps->F); free(ps->tok); free(ps->b); memset(ps, 0, sizeof *ps); }
+
+typedef struct { const u8 *p; size_t n, pos; u64 bits; int cnt; } ZR;
+FINL void zr_fill(ZR *z) { while (z->cnt <= 56 && z->pos < z->n) { z->bits |= (u64)z->p[z->pos++] << z->cnt; z->cnt += 8; } }
+FINL int zr_get(ZR *z, int k, u32 *v)
+{
+  if (z->cnt < k) { zr_fill(z); if (z->cnt < k) return 0; }
+  *v = (u32)(z->bits & (((u64)1 << k) - 1)); z->bits >>= k; z->cnt -= k;
+  return 1;
+}
+FINL size_t zr_bitpos(const ZR *z) { return z->pos * 8 - (size_t)z->cnt; }
+
+#define ZFB 10
+typedef struct { u16 fast[1 << ZFB]; u16 count[16], symbol[288]; } ZHuff;
+static int zhuff_build(ZHuff *h, const u8 *len, int n)
+{
+  u16 offs[16]; int left = 1;
+  memset(h->count, 0, sizeof h->count); memset(h->fast, 0, sizeof h->fast);
+  for (int i = 0; i < n; i++) h->count[len[i]]++;
+  h->count[0] = 0;
+  for (int l = 1; l < 16; l++) { left <<= 1; left -= h->count[l]; if (left < 0) return 0; }      /* more codes than fit */
+  offs[1] = 0;
+  for (int l = 1; l < 15; l++) offs[l + 1] = (u16)(offs[l] + h->count[l]);
+  for (int i = 0; i < n; i++) if (len[i]) h->symbol[offs[len[i]]++] = (u16)i;
+  u32 code = 0; int idx = 0;
+  for (int l = 1; l <= ZFB; l++) {
+    for (int k = 0; k < h->count[l]; k++, code++, idx++) {
+      u32 r = 0;
+      for (int b2 = 0; b2 < l; b2++) r |= ((code >> b2) & 1) << (l - 1 - b2);
+      for (u32 x = r; x < (1u << ZFB); x += 1u << l) h->fast[x] = (u16)((l << 9) | h->symbol[idx]);
+    }
+    code <<= 1;
+  }
+  return 1;
+}
+FINL int zhuff_dec(ZR *z, const ZHuff *h)
+{
+  if (z->cnt < 15) zr_fill(z);
+  const u16 e = h->fast[z->bits & ((1u << ZFB) - 1)];
+  if (e) { const int l = e >> 9; if (l > z->cnt) return -1; z->bits >>= l; z->cnt -= l; return e & 511; }
+  int code = 0, first = 0, index = 0;
+  for (int l = 1; l <= 15; l++) {
+    if (z->cnt < 1) return -1;
+    code |= (int)(z->bits & 1); z->bits >>= 1; z->cnt--;
+    const int c = h->count[l];
+    if (code - c < first) return h->symbol[index + (code - first)];
+    index += c; first += c; first <<= 1; code <<= 1;
+  }
+  return -1;
+}
+
+/* Reads the code lengths of a dynamic block: ll gets nl literal/length lengths, then nd distance lengths. 0 if the header is not valid. */
+static int zdyn_header(ZR *z, u8 *ll, int *nl, int *nd)
+{
+  u32 v; u8 cl[19]; ZHuff h;
+  if (!zr_get(z, 5, &v)) return 0;
+  *nl = (int)v + 257;
+  if (!zr_get(z, 5, &v)) return 0;
+  *nd = (int)v + 1;
+  if (!zr_get(z, 4, &v)) return 0;
+  const int nc = (int)v + 4;
+  if (*nl > 286 || *nd > 30) return 0;
+  memset(cl, 0, sizeof cl);
+  for (int i = 0; i < nc; i++) { if (!zr_get(z, 3, &v)) return 0; cl[ZCLO[i]] = (u8)v; }
+  if (!zhuff_build(&h, cl, 19)) return 0;
+  int i = 0;
+  while (i < *nl + *nd) {
+    const int s = zhuff_dec(z, &h);
+    if (s < 0) return 0;
+    if (s < 16) ll[i++] = (u8)s;
+    else {
+      int rep, val = 0;
+      if (s == 16) { if (!i || !zr_get(z, 2, &v)) return 0; val = ll[i - 1]; rep = 3 + (int)v; }
+      else if (s == 17) { if (!zr_get(z, 3, &v)) return 0; rep = 3 + (int)v; }
+      else { if (!zr_get(z, 7, &v)) return 0; rep = 11 + (int)v; }
+      if (i + rep > *nl + *nd) return 0;
+      while (rep--) ll[i++] = (u8)val;
+    }
+  }
+  return ll[256] != 0;
+}
+
+static u32 adler32(const u8 *p, size_t n)
+{
+  u32 a = 1, b = 0;
+  while (n) {
+    size_t k = n < 5552 ? n : 5552;
+    n -= k;
+    while (k--) { a += *p++; b += a; }
+    a %= 65521; b %= 65521;
+  }
+  return (b << 16) | a;
+}
+
+/* Inflates the zlib stream zd into exactly expect bytes. 0 if it is not a complete, valid stream of that size. */
+static int inflate_parse(const u8 *zd, size_t zn, size_t expect, ZParse *ps)
+{
+  ZR z; memset(&z, 0, sizeof z); z.p = zd; z.n = zn;
+  u32 v; ZHuff *hl = (ZHuff *)malloc(sizeof(ZHuff)), *hd = (ZHuff *)malloc(sizeof(ZHuff)); u8 ll[320];
+  int ok = 0;
+  memset(ps, 0, sizeof *ps);
+  ps->F = (u8 *)malloc(expect + ZPAD); ps->tok = (u8 *)malloc(expect + 8); ps->n = expect; ps->alld1 = 1;
+  if (!hl || !hd || !ps->F || !ps->tok || zn < 6) goto done;
+  if ((zd[0] & 15) != 8 || (zd[0] >> 4) > 7 || ((zd[0] << 8) | zd[1]) % 31 || (zd[1] & 32)) goto done;        /* zlib header: deflate, window up to 32K, no preset dictionary */
+  ps->zhdr[0] = zd[0]; ps->zhdr[1] = zd[1];
+  z.pos = 2;
+  u8 *F = ps->F, *tp = ps->tok;
+  size_t pos = 0;
+  for (;;) {
+    if (ps->nb == ps->capb) {
+      const size_t nc = ps->capb ? ps->capb * 2 : 64;
+      ZBlk *nbk = (ZBlk *)realloc(ps->b, nc * sizeof(ZBlk));
+      if (!nbk) goto done;
+      ps->b = nbk; ps->capb = nc;
+    }
+    ZBlk *b = &ps->b[ps->nb++]; memset(b, 0, sizeof *b);
+    u32 fin, ntok = 0;
+    b->start = (u32)pos; b->toff = (size_t)(tp - ps->tok); b->sbit = zr_bitpos(&z);
+    if (!zr_get(&z, 1, &fin) || !zr_get(&z, 2, &v)) goto done;
+    b->type = (u8)v;
+    if (b->type == 0) {
+      const int padn = z.cnt & 7;
+      if (!zr_get(&z, padn, &v)) goto done;
+      b->padv = (u8)v;
+      u32 len, nlen;
+      if (!zr_get(&z, 16, &len) || !zr_get(&z, 16, &nlen) || (len ^ nlen) != 0xFFFF || len > expect - pos) goto done;
+      for (u32 i = 0; i < len; i++) { if (!zr_get(&z, 8, &v)) goto done; F[pos++] = (u8)v; *tp++ = 0; }
+      ntok = len; ps->nstored++;
+    } else if (b->type == 3) goto done;
+    else {
+      int nl = 288, nd = 30;
+      if (b->type == 1) { memcpy(ll, ZSL, 288); memcpy(ll + 288, ZSD, 30); }
+      else {
+        b->hbit = zr_bitpos(&z);
+        if (!zdyn_header(&z, ll, &nl, &nd)) goto done;
+        b->hlen = (u32)(zr_bitpos(&z) - b->hbit);
+      }
+      if (!zhuff_build(hl, ll, nl) || !zhuff_build(hd, ll + nl, nd)) goto done;
+      for (;;) {
+        const int s = zhuff_dec(&z, hl);
+        if (s < 0) goto done;
+        if (s < 256) { if (pos >= expect) goto done; F[pos++] = (u8)s; *tp++ = 0; ntok++; continue; }
+        if (s == 256) break;
+        if (s > 285) goto done;
+        u32 len = ZLB[s - 257], dist;
+        if (ZLX[s - 257]) { if (!zr_get(&z, ZLX[s - 257], &v)) goto done; len += v; }
+        const int ds = zhuff_dec(&z, hd);
+        if (ds < 0 || ds > 29) goto done;
+        dist = ZDB[ds];
+        if (ZDX[ds]) { if (!zr_get(&z, ZDX[ds], &v)) goto done; dist += v; }
+        if (dist > pos || len > expect - pos || len > 258) goto done;
+        tp += tok_put(tp, len, dist); ntok++; ps->nmatch++;
+        if (dist != 1) ps->alld1 = 0;
+        if (dist >= 8 && len >= 8) { size_t i = 0; for (; i + 8 <= len; i += 8) memcpy(F + pos + i, F + pos + i - dist, 8); for (; i < len; i++) F[pos + i] = F[pos + i - dist]; pos += len; }
+        else for (u32 i = 0; i < len; i++, pos++) F[pos] = F[pos - dist];
+      }
+    }
+    b->len = (u32)pos - b->start; b->ntok = ntok; ps->ntok += ntok;
+    if (fin) break;
+  }
+  if (pos != expect) goto done;
+  ps->tlen = (size_t)(tp - ps->tok);
+  /* miniz hands its output over in a 32 KB buffer (as used through Rust's flate2); a block that does not fit makes it return
+     to its caller, and on coming back it tops up its input to a full piece: note the blocks that follow such a block */
+  for (size_t i = 1; i < ps->nb; i++) ps->b[i].piece = (ps->b[i].sbit >> 3) - (ps->b[i - 1].sbit >> 3) > 32768;
+  {
+    const int padn = z.cnt & 7;
+    if (!zr_get(&z, padn, &v)) goto done;
+    ps->endpad = (int)v;
+    u32 ad = 0;
+    for (int i = 0; i < 4; i++) { if (!zr_get(&z, 8, &v)) goto done; ad = (ad << 8) | v; }
+    if (zr_bitpos(&z) != zn * 8 || ad != adler32(F, expect)) goto done;          /* nothing may follow the stream */
+  }
+  memset(F + expect, 0, ZPAD);
+  ok = 1;
+done:
+  free(hl); free(hd);
+  if (!ok) zparse_free(ps);
+  return ok;
+}
+
+/* ---------- deflate: writing a block the way zlib writes it ---------- */
+typedef struct { Buf *o; u64 acc; int cnt; } BW;
+FINL void bw_put(BW *w, u32 v, int n)             /* n bits, lowest first; n <= 16 */
+{
+  w->acc |= (u64)v << w->cnt; w->cnt += n;
+  if (w->cnt >= 32) {
+    Buf *o = w->o;
+    if (o->n + 4 <= o->cap || buf_grow(o, 4)) { wr_u32(o->d + o->n, (u32)w->acc); o->n += 4; }
+    w->acc >>= 32; w->cnt -= 32;
+  }
+}
+static void bw_pad(BW *w, u32 padv)               /* up to the next byte boundary, filling with these bits; then write the whole bytes out */
+{
+  const int k = (8 - (w->cnt & 7)) & 7;
+  if (k) bw_put(w, padv & ((1u << k) - 1), k);
+  while (w->cnt >= 8) { buf_put(w->o, (u8)w->acc); w->acc >>= 8; w->cnt -= 8; }
+}
+
+/* zlib's Huffman tree builder (trees.c: build_tree and gen_bitlen), kept step for step: which of two equally rare
+   symbols ends up with the shorter code depends on the order in which its heap happens to visit them. */
+typedef struct { u32 opt, stat; int heap[573]; u8 depth[573]; u16 dad[573]; u16 blc[16]; } ZTW;
+#define ZSM(a, b) (freq[a] < freq[b] || (freq[a] == freq[b] && w->depth[a] <= w->depth[b]))
+static void zheap_down(ZTW *w, const u32 *freq, int k, int hl)
+{
+  const int v = w->heap[k]; int j = k << 1;
+  while (j <= hl) {
+    if (j < hl && ZSM(w->heap[j + 1], w->heap[j])) j++;
+    if (ZSM(v, w->heap[j])) break;
+    w->heap[k] = w->heap[j]; k = j; j <<= 1;
+  }
+  w->heap[k] = v;
+}
+/* freq and len have room for 2 * elems + 1 entries. Returns the largest symbol in use; adds the coded size to w->opt
+   and the size with the fixed codes (slen, if there are any) to w->stat. */
+static int ztree_build(ZTW *w, u32 *freq, u16 *len, int elems, const u8 *slen, const u8 *extra, int base, int maxlen)
+{
+  int hl = 0, hmax = 573, max_code = -1, node, n, m, h, bits;
+  for (n = 0; n < elems; n++) { if (freq[n]) { w->heap[++hl] = max_code = n; w->depth[n] = 0; } else len[n] = 0; }
+  while (hl < 2) {                                 /* at least two codes, even if unused */
+    node = w->heap[++hl] = (max_code < 2 ? ++max_code : 0);
+    freq[node] = 1; w->depth[node] = 0; w->opt--;
+    if (slen) w->stat -= slen[node];
+  }
+  for (n = hl / 2; n >= 1; n--) zheap_down(w, freq, n, hl);
+  node = elems;
+  do {
+    n = w->heap[1]; w->heap[1] = w->heap[hl--]; zheap_down(w, freq, 1, hl);
+    m = w->heap[1];
+    w->heap[--hmax] = n; w->heap[--hmax] = m;
+    freq[node] = freq[n] + freq[m];
+    w->depth[node] = (u8)((w->depth[n] >= w->depth[m] ? w->depth[n] : w->depth[m]) + 1);
+    w->dad[n] = w->dad[m] = (u16)node;
+    w->heap[1] = node++;
+    zheap_down(w, freq, 1, hl);
+  } while (hl >= 2);
+  w->heap[--hmax] = w->heap[1];
+  for (bits = 0; bits <= 15; bits++) w->blc[bits] = 0;
+  len[w->heap[hmax]] = 0;
+  int overflow = 0;
+  for (h = hmax + 1; h < 573; h++) {
+    n = w->heap[h];
+    bits = len[w->dad[n]] + 1;
+    if (bits > maxlen) { bits = maxlen; overflow++; }
+    len[n] = (u16)bits;
+    if (n > max_code) continue;                    /* not a leaf */
+    w->blc[bits]++;
+    const int xbits = n >= base ? extra[n - base] : 0;
+    w->opt += freq[n] * (u32)(bits + xbits);
+    if (slen) w->stat += freq[n] * (u32)(slen[n] + xbits);
+  }
+  if (overflow) {
+    do {
+      bits = maxlen - 1;
+      while (w->blc[bits] == 0) bits--;
+      w->blc[bits]--; w->blc[bits + 1] += 2; w->blc[maxlen]--;
+      overflow -= 2;
+    } while (overflow > 0);
+    h = 573;
+    for (bits = maxlen; bits != 0; bits--) {
+      n = w->blc[bits];
+      while (n != 0) {
+        m = w->heap[--h];
+        if (m > max_code) continue;
+        if (len[m] != (u16)bits) { w->opt += ((u32)bits - len[m]) * freq[m]; len[m] = (u16)bits; }
+        n--;
+      }
+    }
+  }
+  return max_code;
+}
+
+static void zcodes(const u16 *len, int n, u16 *code)      /* the codes that go with a set of lengths, already bit-reversed for writing */
+{
+  u16 cnt[16], next[16]; u32 c = 0;
+  memset(cnt, 0, sizeof cnt);
+  for (int i = 0; i < n; i++) if (len[i] && len[i] <= 15) cnt[len[i]]++;
+  next[0] = 0;
+  for (int b = 1; b <= 15; b++) { c = (c + cnt[b - 1]) << 1; next[b] = (u16)c; }
+  for (int i = 0; i < n; i++) {
+    const int l = len[i];
+    u32 r = 0;
+    if (l && l <= 15) { u32 v = next[l]++; for (int b = 0; b < l; b++) { r = (r << 1) | (v & 1); v >>= 1; } }
+    code[i] = (u16)r;
+  }
+}
+
+/* The code lengths of a tree, run-length coded as deflate prescribes (trees.c: scan_tree and send_tree).
+   With blf it counts the symbols of that coding; without, it writes them. */
+static void ztree_rle(u16 *len, int max_code, u32 *blf, BW *bw, const u16 *bcode, const u16 *blen)
+{
+  int prevlen = -1, curlen, nextlen = len[0], count = 0, max_count = 7, min_count = 4;
+  if (nextlen == 0) { max_count = 138; min_count = 3; }
+  len[max_code + 1] = 0xFFFF;                      /* guard */
+  for (int n = 0; n <= max_code; n++) {
+    curlen = nextlen; nextlen = len[n + 1];
+    if (++count < max_count && curlen == nextlen) continue;
+    if (blf) {
+      if (count < min_count) blf[curlen] += (u32)count;
+      else if (curlen != 0) { if (curlen != prevlen) blf[curlen]++; blf[16]++; }
+      else if (count <= 10) blf[17]++;
+      else blf[18]++;
+    } else {
+      if (count < min_count) { do bw_put(bw, bcode[curlen], blen[curlen]); while (--count != 0); }
+      else if (curlen != 0) {
+        if (curlen != prevlen) { bw_put(bw, bcode[curlen], blen[curlen]); count--; }
+        bw_put(bw, bcode[16], blen[16]); bw_put(bw, (u32)(count - 3), 2);
+      } else if (count <= 10) { bw_put(bw, bcode[17], blen[17]); bw_put(bw, (u32)(count - 3), 3); }
+      else { bw_put(bw, bcode[18], blen[18]); bw_put(bw, (u32)(count - 11), 7); }
+    }
+    count = 0; prevlen = curlen;
+    if (nextlen == 0) { max_count = 138; min_count = 3; }
+    else if (curlen == nextlen) { max_count = 6; min_count = 3; }
+    else { max_count = 7; min_count = 4; }
+  }
+}
+
+typedef struct {                                   /* working space for one block */
+  u32 lf[573], df[61], bf[39];                     /* how often each literal/length, distance and code-length symbol occurs */
+  u16 ll[573], dl[61], bl[39];                     /* their code lengths */
+  u16 lc[288], dc[30], bc[19], el[288], ed[30];    /* codes; the lengths used for writing */
+  ZTW w;
+} ZBW;
+
+/* From the symbol counts of a block: zlib's code lengths. Returns 1 if zlib would write the block with the fixed codes instead. */
+static int zblock_plan(ZBW *k, int *lmax, int *dmax, int *mbi)
+{
+  ZTW *w = &k->w;
+  w->opt = w->stat = 0;
+  *lmax = ztree_build(w, k->lf, k->ll, 286, ZSL, ZLX, 257, 15);
+  *dmax = ztree_build(w, k->df, k->dl, 30, ZSD, ZDX, 0, 15);
+  memset(k->bf, 0, 19 * sizeof(u32));
+  ztree_rle(k->ll, *lmax, k->bf, NULL, NULL, NULL);
+  ztree_rle(k->dl, *dmax, k->bf, NULL, NULL, NULL);
+  ztree_build(w, k->bf, k->bl, 19, NULL, ZBX, 0, 7);
+  int m;
+  for (m = 18; m >= 3; m--) if (k->bl[ZCLO[m]]) break;
+  *mbi = m;
+  w->opt += 3 * ((u32)m + 1) + 14;
+  return ((w->stat + 10) >> 3) <= ((w->opt + 10) >> 3);
+}
+static void zblock_trees(BW *bw, ZBW *k, int lmax, int dmax, int mbi)       /* the header of a dynamic block: the code lengths */
+{
+  zcodes(k->bl, 19, k->bc);
+  bw_put(bw, (u32)(lmax + 1 - 257), 5); bw_put(bw, (u32)dmax, 5); bw_put(bw, (u32)(mbi + 1 - 4), 4);
+  for (int r = 0; r <= mbi; r++) bw_put(bw, k->bl[ZCLO[r]], 3);
+  ztree_rle(k->ll, lmax, NULL, bw, k->bc, k->bl);
+  ztree_rle(k->dl, dmax, NULL, bw, k->bc, k->bl);
+}
+
+FINL u32 bits_at(const u8 *p, size_t bit, int n)           /* n <= 16 bits starting at a bit offset; the caller keeps it inside the array */
+{
+  u32 v = 0;
+  for (int i = 0; i < n; i++, bit++) v |= (u32)((p[bit >> 3] >> (bit & 7)) & 1) << i;
+  return v;
+}
+
+/* Counts what the tokens of a block cover and how often each symbol occurs. 0 if a token does not fit the data. */
+static int zblock_count(ZBW *k, const u8 *F, size_t n, size_t *pos, const u8 **tokp, const u8 *tokend, u32 ntok)
+{
+  const u8 *tp = *tokp; size_t p = *pos;
+  memset(k->lf, 0, 286 * sizeof(u32)); memset(k->df, 0, 30 * sizeof(u32));
+  for (u32 i = 0; i < ntok; i++) {
+    u32 len, dist;
+    if (tp >= tokend || (tp[0] && tokend - tp < 3)) return 0;
+    tp += tok_get(tp, &len, &dist);
+    if (!len) { if (p >= n) return 0; k->lf[F[p++]]++; }
+    else { if (len < 3 || len > n - p || dist > p) return 0; k->lf[257 + ZLC[len]]++; k->df[zdcode(dist)]++; p += len; }
+  }
+  k->lf[256] = 1;
+  *pos = p; *tokp = tp;
+  return 1;
+}
+
+/* Writes one block as its kind says. 0 if that cannot be done. */
+static int zblock_write(BW *bw, ZBW *k, const u8 *F, size_t n, size_t *pos, const u8 **tokp, const u8 *tokend, const ZBlk *b, int last)
+{
+  const u8 *tp = *tokp; size_t p = *pos; const size_t p0 = p;
+  if (!zblock_count(k, F, n, &p, &tp, tokend, b->ntok)) return 0;
+  if (b->kind == ZK_STORED) {
+    const size_t len = p - p0;
+    if (len > 65535) return 0;
+    bw_put(bw, (u32)last, 3); bw_pad(bw, b->padv);
+    buf_put(bw->o, (u8)len); buf_put(bw->o, (u8)(len >> 8)); buf_put(bw->o, (u8)~len); buf_put(bw->o, (u8)(~len >> 8));
+    buf_write(bw->o, F + p0, len);
+  } else {
+    int lmax = 0, dmax = 0, mbi = 0, fixed = b->kind == ZK_FIXED;
+    if (b->kind == ZK_DYN || b->kind == ZK_AUTO) { const int f = zblock_plan(k, &lmax, &dmax, &mbi); if (b->kind == ZK_AUTO) fixed = f; }
+    memset(k->el, 0, sizeof k->el); memset(k->ed, 0, sizeof k->ed);
+    if (fixed) {
+      bw_put(bw, (u32)last | 2, 3);
+      for (int i = 0; i < 288; i++) k->el[i] = ZSL[i];
+      for (int i = 0; i < 30; i++) k->ed[i] = ZSD[i];
+    } else if (b->kind == ZK_RAW) {
+      ZR zr; u8 ll[320]; int nl, nd;
+      memset(&zr, 0, sizeof zr); zr.p = b->hraw; zr.n = ((size_t)b->hlen + 7) / 8;
+      if (!b->hraw || !zdyn_header(&zr, ll, &nl, &nd) || zr_bitpos(&zr) != b->hlen) return 0;
+      bw_put(bw, (u32)last | 4, 3);
+      for (u32 i = 0; i < b->hlen; i += 16) { const int t = b->hlen - i < 16 ? (int)(b->hlen - i) : 16; bw_put(bw, bits_at(b->hraw, i, t), t); }
+      for (int i = 0; i < nl; i++) k->el[i] = ll[i];
+      for (int i = 0; i < nd; i++) k->ed[i] = ll[nl + i];
+    } else {
+      bw_put(bw, (u32)last | 4, 3);
+      zblock_trees(bw, k, lmax, dmax, mbi);
+      for (int i = 0; i <= lmax; i++) k->el[i] = k->ll[i];
+      for (int i = 0; i <= dmax; i++) k->ed[i] = k->dl[i];
+    }
+    zcodes(k->el, 288, k->lc); zcodes(k->ed, 30, k->dc);
+    tp = *tokp; p = p0;
+    for (u32 i = 0; i < b->ntok; i++) {
+      u32 len, dist;
+      tp += tok_get(tp, &len, &dist);
+      if (!len) { const int s = F[p++]; if (!k->el[s]) return 0; bw_put(bw, k->lc[s], k->el[s]); }
+      else {
+        const int lc = ZLC[len], s = 257 + lc, dc = zdcode(dist);
+        if (!k->el[s] || !k->ed[dc]) return 0;
+        bw_put(bw, k->lc[s], k->el[s]);
+        if (ZLX[lc]) bw_put(bw, len - ZLB[lc], ZLX[lc]);
+        bw_put(bw, k->dc[dc], k->ed[dc]);
+        if (ZDX[dc]) bw_put(bw, dist - ZDB[dc], ZDX[dc]);
+        p += len;
+      }
+    }
+    if (!k->el[256]) return 0;
+    bw_put(bw, k->lc[256], k->el[256]);
+  }
+  *pos = p; *tokp = tp;
+  return !bw->o->fail;
+}
+
+/* The whole zlib stream: header, the blocks, padding, checksum. 0 if the tokens and blocks do not describe the data. */
+static int zstream_build(Buf *o, const u8 *F, size_t n, const u8 *tok, size_t tlen, const ZBlk *blk, size_t nb, const u8 *zhdr, int endpad)
+{
+  ZBW *k = (ZBW *)malloc(sizeof(ZBW));
+  if (!k) { o->fail = 1; return 0; }
+  BW bw; bw.o = o; bw.acc = 0; bw.cnt = 0;
+  buf_put(o, zhdr[0]); buf_put(o, zhdr[1]);
+  size_t pos = 0; const u8 *tp = tok; int ok = nb > 0;
+  for (size_t i = 0; ok && i < nb; i++) ok = zblock_write(&bw, k, F, n, &pos, &tp, tok + tlen, &blk[i], i + 1 == nb);
+  if (ok && (pos != n || tp != tok + tlen)) ok = 0;
+  if (ok) { bw_pad(&bw, (u32)endpad); buf_be32(o, adler32(F, n)); ok = !o->fail; }
+  free(k);
+  return ok;
+}
+
+/* Packing: decides how each block of the stream will be written. For a dynamic block it checks whether zlib's own code
+   lengths are the ones the stream uses; if not, the header bits are kept (in hb). Also notes what zlib would have chosen. */
+static int zblocks_classify(ZParse *ps, const u8 *zs, Buf *hb)
+{
+  ZBW *k = (ZBW *)malloc(sizeof(ZBW));
+  Buf t = { 0, 0, 0, 0 };
+  if (!k) return 0;
+  size_t pos = 0; const u8 *tp = ps->tok; int ok = 1;
+  size_t *hoff = (size_t *)malloc((ps->nb + 1) * sizeof(size_t));
+  if (!hoff) { free(k); return 0; }
+  for (size_t i = 0; ok && i < ps->nb; i++) {
+    ZBlk *b = &ps->b[i];
+    hoff[i] = (size_t)-1;
+    if (!zblock_count(k, ps->F, ps->n, &pos, &tp, ps->tok + ps->tlen, b->ntok)) { ok = 0; break; }
+    if (b->type == 0) { b->kind = ZK_STORED; b->autok = 255; continue; }
+    int lmax, dmax, mbi;
+    const int fixed = zblock_plan(k, &lmax, &dmax, &mbi);
+    b->autok = (u8)(fixed ? 1 : 2);
+    if (b->type == 1) { b->kind = ZK_FIXED; continue; }
+    BW bw; bw.o = &t; bw.acc = 0; bw.cnt = 0; t.n = 0;
+    zblock_trees(&bw, k, lmax, dmax, mbi);
+    const u32 bits = (u32)(t.n * 8 + (size_t)bw.cnt);
+    bw_pad(&bw, 0);
+    int same = bits == b->hlen && !t.fail;
+    for (u32 j = 0; same && j < b->hlen; j += 16) { const int c = b->hlen - j < 16 ? (int)(b->hlen - j) : 16; same = bits_at(zs, b->hbit + j, c) == bits_at(t.d, j, c); }
+    if (same) b->kind = ZK_DYN;
+    else {                                         /* keep the header as it is */
+      b->kind = ZK_RAW; hoff[i] = hb->n;
+      for (u32 j = 0; j < b->hlen; j += 8) { const int c = b->hlen - j < 8 ? (int)(b->hlen - j) : 8; buf_put(hb, (u8)bits_at(zs, b->hbit + j, c)); }
+    }
+    if (t.fail) ok = 0;
+  }
+  if (hb->fail) ok = 0;
+  for (size_t i = 0; ok && i < ps->nb; i++) if (hoff[i] != (size_t)-1) ps->b[i].hraw = hb->d + hoff[i];
+  free(t.d); free(k); free(hoff);
+  return ok;
+}
+
+/* ---------- deflate: recomputing zlib's choices ----------
+   zlib decides, byte position by byte position, between a literal and a match, using a hash table of three-byte strings
+   and chains of earlier positions with the same hash (deflate.c: deflate_fast, deflate_slow, deflate_rle, longest_match).
+   This follows that code step for step, on absolute positions instead of zlib's sliding window. Details that matter:
+   the chain is walked at most `chain` steps and stops at the first match of `nice` bytes; a quarter as long once a
+   match of `good` bytes is in hand; levels 4-9 look one position ahead before taking a match (lazy matching);
+   the string at the start of the window can never be matched; and near the end of the data the search compares
+   bytes past the end, which are zeros at first and, once the window has slid, bytes from one window back. */
+typedef struct { u8 func, level, filtered, mem, wbits; } ZCfg;      /* func: by level, one of zlib's two special strategies, or miniz's fastest */
+enum { ZF_LEVEL = 0, ZF_HUFF = 1, ZF_RLE = 2, ZF_MINIZ = 3 };
+static const u16 ZCONF[10][4] = {                 /* per level: good, lazy, nice, chain */
+  { 0, 0, 0, 0 }, { 4, 4, 8, 4 }, { 4, 5, 16, 8 }, { 4, 6, 32, 32 }, { 4, 4, 16, 16 },
+  { 8, 16, 32, 32 }, { 8, 16, 128, 128 }, { 8, 32, 128, 256 }, { 32, 128, 258, 1024 }, { 32, 258, 258, 4096 }
+};
+
+typedef struct {
+  const ZCfg *c; u8 *F; size_t n, stop;           /* stop: packing trial runs end once this many bytes are covered */
+  const u8 *atok; const ZBlk *blk; size_t nblk;   /* packing: the stream's tokens and blocks; unpacking: the blocks, if their token counts are known beforehand */
+  Buf *cor; size_t maxcor;                        /* packing: where corrections go (or NULL to only count them); give up beyond maxcor */
+  const u8 *cin, *cend;                           /* unpacking: the corrections */
+  u8 *etok; u32 *bcount;                          /* out, both optional: every token; packing: tokens per block */
+  size_t etlen, ncor; u32 ntok; int bad, over;    /* out */
+  size_t bi, bend; const u8 *ap; int in_stored, newblock; u32 tblock, lastc, nextc;      /* newblock: a block ended with the token just decided */
+} ZRun;
+
+static void zrun_block(ZRun *r)                   /* packing: settle on the block that holds the next byte */
+{
+  while (r->bi < r->nblk && r->blk[r->bi].len == 0) { if (r->bcount) r->bcount[r->bi] = 0; r->bi++; }
+  if (r->bi < r->nblk) { const ZBlk *b = &r->blk[r->bi]; r->bend = (size_t)b->start + b->len; r->in_stored = b->type == 0; r->ap = r->atok + b->toff; }
+}
+static void zrun_next_cor(ZRun *r)                /* unpacking: read where the next correction applies */
+{
+  u32 d;
+  if (r->cin >= r->cend) { r->nextc = 0xFFFFFFFFu; return; }
+  if (!rd_var(&r->cin, r->cend, &d) || d > 0xFFFFFFFEu - r->lastc) { r->bad = 1; r->nextc = 0xFFFFFFFFu; return; }
+  r->nextc = r->lastc + d; r->lastc = r->nextc;
+}
+
+/* zlib would emit (plen, pdist) at byte q; plen 0 is a literal. Returns what the stream really has there. */
+FINL u32 zdecide(ZRun *r, size_t q, u32 plen, u32 pdist, u32 *adist)
+{
+  u32 alen = plen, ad = pdist;
+  if (r->atok) {
+    if (r->in_stored) { if (alen > r->bend - q) { alen = 0; ad = 0; } }       /* inside a stored block the stream has no tokens: zlib's own, cut at the block's end */
+    else r->ap += tok_get(r->ap, &alen, &ad);
+    if (alen != plen || (alen && ad != pdist)) {
+      if (r->cor) { u8 t[3]; buf_var(r->cor, r->ntok - r->lastc); r->lastc = r->ntok; buf_write(r->cor, t, tok_put(t, alen, ad)); }
+      if (++r->ncor > r->maxcor || r->ncor > 64 + (size_t)r->ntok / 16) r->over = 1;      /* too many: these are not zlib's choices */
+    }
+  } else if (r->ntok == r->nextc) {
+    if (r->cend - r->cin < 1 || (r->cin[0] && r->cend - r->cin < 3)) { r->bad = 1; return 0; }
+    r->cin += tok_get(r->cin, &alen, &ad);
+    if (alen && (alen < 3 || alen > r->n - q || ad > q)) { r->bad = 1; return 0; }
+    zrun_next_cor(r);
+  }
+  if (r->etok) r->etlen += tok_put(r->etok + r->etlen, alen, ad);
+  r->ntok++;
+  if (r->atok) {
+    if (r->bi < r->nblk && q + (alen ? alen : 1) >= r->bend) {                    /* the block is complete */
+      if (r->bcount) r->bcount[r->bi] = r->ntok - r->tblock;
+      r->tblock = r->ntok; r->bi++; r->newblock = 1;
+      zrun_block(r);
+    }
+  } else if (r->bi < r->nblk && r->ntok - r->tblock >= r->blk[r->bi].ntok) {
+    r->tblock = r->ntok; r->bi++; r->newblock = 1;
+    while (r->bi < r->nblk && r->blk[r->bi].ntok == 0) r->bi++;
+  }
+  *adist = ad;
+  return alen;
+}
+
+FINL int zcommon(const u8 *a, const u8 *b, int max)        /* bytes the two strings share at their start, at most max; may read 7 bytes beyond max */
+{
+  int i = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  while (i < max) {
+    u64 x, y;
+    memcpy(&x, a + i, 8); memcpy(&y, b + i, 8);
+    if (x != y) { i += ctz64(x ^ y) >> 3; return i < max ? i : max; }
+    i += 8;
+  }
+  return max;
+#else
+  while (i < max && a[i] == b[i]) i++;
+  return i;
+#endif
+}
+
+/* Runs zlib's choices over the filtered bytes. 0 only if memory ran out; r->bad and r->over report the rest. */
+static int zemu(ZRun *r)
+{
+  const ZCfg *c = r->c; u8 *F = r->F; const size_t n = r->n;
+  const u32 w = 1u << c->wbits, wmask = w - 1, maxd = w - 262;
+  const int hbits = c->mem + 7, hshift = (hbits + 2) / 3; const u32 hmask = (1u << hbits) - 1;
+  const u32 good = ZCONF[c->level][0], lazy = ZCONF[c->level][1], nicec = ZCONF[c->level][2], chainc = ZCONF[c->level][3];
+  const int slow = c->level >= 4;
+  u32 *head = NULL, *prev = NULL;
+  r->etlen = 0; r->ncor = 0; r->ntok = 0; r->bad = 0; r->over = 0; r->bi = 0; r->bend = 0; r->in_stored = 0; r->newblock = 0; r->tblock = 0; r->lastc = 0; r->nextc = 0xFFFFFFFFu;
+  if (r->atok) zrun_block(r);
+  else { zrun_next_cor(r); while (r->bi < r->nblk && r->blk[r->bi].ntok == 0) r->bi++; }
+  memset(F + n, 0, ZPAD);
+  if (c->func == ZF_LEVEL) {
+    head = (u32 *)calloc((size_t)1 << hbits, sizeof(u32)); prev = (u32 *)calloc(w, sizeof(u32));
+    if (!head || !prev) { free(head); free(prev); return 0; }
+  }
+#define ZHASH(p) ((((u32)F[p] << (2 * hshift)) ^ ((u32)F[(p) + 1] << hshift) ^ F[(p) + 2]) & hmask)
+#define ZINSERT(p, hh) do { const u32 h_ = ZHASH(p); (hh) = head[h_]; prev[(p) & wmask] = (hh); head[h_] = (u32)(p); } while (0)
+/* zlib's longest_match: the best match for position p_ among the chain starting at cur_, longer than best_ */
+#define ZLONGEST(p_, cur_, best_, ms_, out_) do { \
+    u32 chain_ = chainc, cur2_ = (cur_); int bl_ = (int)(best_); \
+    const u32 la_ = (u32)(n - (p_)), limit_ = (p_) - wbase > maxd ? (u32)(p_) - maxd : wbase; \
+    const int nice_ = nicec > la_ ? (int)la_ : (int)nicec; \
+    const u8 *sc_ = F + (p_); \
+    if ((u32)bl_ >= good) chain_ >>= 2; \
+    do { \
+      const u8 *m_ = F + cur2_; \
+      if (m_[bl_] != sc_[bl_] || m_[bl_ - 1] != sc_[bl_ - 1] || m_[0] != sc_[0] || m_[1] != sc_[1]) continue; \
+      const int len_ = 3 + zcommon(sc_ + 3, m_ + 3, 255); \
+      if (len_ > bl_) { (ms_) = cur2_; bl_ = len_; if (len_ >= nice_) break; } \
+    } while ((cur2_ = prev[cur2_ & wmask]) > limit_ && --chain_ != 0); \
+    (out_) = (u32)bl_ <= la_ ? (u32)bl_ : la_; \
+  } while (0)
+/* at the top of each of zlib's steps: its window moves on when fewer than 262 bytes of lookahead are left */
+#define ZWINDOW(p_) do { \
+    if (wend - (p_) < 262) { \
+      if ((p_) - wbase >= 2 * (size_t)w - 262) { wbase += w; if (!slid) { slid = 1; for (int i_ = 0; i_ < ZPAD; i_++) F[n + (size_t)i_] = F[n + (size_t)i_ - w]; } } \
+      wend = n - wbase < 2 * (size_t)w ? n : (size_t)wbase + 2 * (size_t)w; \
+    } \
+  } while (0)
+  u32 wbase = 0; size_t wend = n < 2 * (size_t)w ? n : 2 * (size_t)w; int slid = 0;
+  size_t p = 0;
+  if (c->func == ZF_HUFF) {
+    for (; p < n && p < r->stop && !r->over && !r->bad; ) { u32 ad; const u32 al = zdecide(r, p, 0, 0, &ad); p += al ? al : 1; }
+  } else if (c->func == ZF_RLE) {
+    while (p < n && p < r->stop && !r->over && !r->bad) {
+      u32 L = 0, ad;
+      if (n - p >= 3 && p > 0) {
+        const u8 pv = F[p - 1];
+        if (F[p] == pv && F[p + 1] == pv && F[p + 2] == pv) {
+          L = 3;
+          while (L < 258 && F[p + L] == pv) L++;
+          if (L > n - p) L = (u32)(n - p);
+        }
+      }
+      const u32 al = zdecide(r, p, L, L ? 1 : 0, &ad);
+      p += al ? al : 1;
+    }
+  } else if (c->func == ZF_MINIZ) {
+    /* miniz's fastest setting (tdefl_compress_fast; Rust's miniz_oxide has the same code): the data is taken a piece of 4096
+       bytes at a time, and a match never runs past the end of its piece. A table of 4096 entries, keyed by a hash of the
+       next three bytes, holds the last position where a token began with that hash, as 16 bits. That one place is tried and
+       nothing else; a match of three bytes from 8192 bytes back or more is not taken. The last three bytes of a piece are
+       literals. A new piece also begins with every block that is marked so (level 1), which is what happens when the
+       compressor had to hand over its output after the block before; with level 2 the pieces just follow one another. */
+    u16 *ht = (u16 *)calloc(4096, sizeof(u16));
+    size_t dsize = 0, pstart = 0; int fresh = 1;   /* dsize: how far back a match may reach */
+    if (!ht) return 0;
+    while (p < n && p < r->stop && !r->over && !r->bad) {
+      if (r->newblock) { r->newblock = 0; if (c->level == 1 && r->bi < r->nblk && r->blk[r->bi].piece) { pstart = p; fresh = 1; } }
+      while (p - pstart >= 4096) { pstart += 4096; fresh = 1; }
+      const size_t pe = n - pstart < 4096 ? n : pstart + 4096, la = pe - p;
+      u32 L = 0, dist = 0, ad;
+      if (fresh) { fresh = 0; if (dsize > 32768 - (pe - pstart)) dsize = 32768 - (pe - pstart); }
+      if (la >= 4) {
+        const u32 t = (u32)F[p] | ((u32)F[p + 1] << 8) | ((u32)F[p + 2] << 16), h = (t ^ (t >> 17)) & 4095;
+        const u32 probe = ht[h];
+        ht[h] = (u16)p;
+        dist = (u16)((u32)p - probe);
+        if (dist && dist <= dsize) {
+          const u8 *q = F + p - dist;
+          if (q[0] == F[p] && q[1] == F[p + 1] && q[2] == F[p + 2]) {
+            L = 3 + (u32)zcommon(F + p + 3, q + 3, 255);
+            if (L == 3 && dist >= 8192) L = 0;
+            else if (L > la) L = (u32)la;
+          }
+        }
+      }
+      const u32 al = zdecide(r, p, L, L ? dist : 0, &ad);
+      const size_t step = al ? al : 1;
+      p += step; dsize = dsize + step > 32768 ? 32768 : dsize + step;
+    }
+    free(ht);
+  } else if (!slow) {
+    while (p < n && p < r->stop && !r->over && !r->bad) {
+      u32 hh = 0, L = 2, ms = 0, ad;
+      ZWINDOW(p);
+      if (n - p >= 3) ZINSERT(p, hh);
+      if (hh > wbase && p - hh <= maxd) ZLONGEST(p, hh, 2, ms, L);
+      const u32 pl = L >= 3 ? L : 0;
+      const u32 al = zdecide(r, p, pl, pl ? (u32)p - ms : 0, &ad);
+      if (al) {
+        if (al <= lazy && n - p - al >= 3) for (size_t i = p + 1; i < p + al; i++) { u32 t; ZINSERT(i, t); (void)t; }
+        p += al;
+      } else p++;
+    }
+  } else {
+    int ma = 0; u32 ml = 2, ms = 0;                /* zlib's match_available, match_length, match_start */
+    while (p < n && !r->over && !r->bad) {
+      u32 hh = 0, ad;
+      ZWINDOW(p);
+      if (n - p >= 3) ZINSERT(p, hh);
+      const u32 pl = ml, pm = ms;                  /* the match found one position back */
+      ml = 2;
+      if (hh > wbase && pl < lazy && p - hh <= maxd) {
+        ZLONGEST(p, hh, pl, ms, ml);
+        if (ml <= 5 && (c->filtered || (ml == 3 && p - ms > 4096))) ml = 2;
+      }
+      const int pmatch = pl >= 3 && ml <= pl;      /* the earlier match stands: zlib emits it */
+      if (!pmatch && !ma) { ma = 1; p++; continue; }
+      const size_t q = p - 1;
+      if (q >= r->stop) break;
+      const u32 al = zdecide(r, q, pmatch ? pl : 0, pmatch ? (u32)(q - pm) : 0, &ad);
+      if (r->bad) break;
+      if (al) {
+        for (size_t i = p + 1; i < q + al; i++) if (n - i >= 3) { u32 t; ZINSERT(i, t); (void)t; }
+        ma = 0; ml = 2; p = q + al;
+      } else {
+        if (pmatch) {                              /* zlib would have taken the match but the stream has a literal: look again from here */
+          ml = 2;
+          if (hh > wbase && 2 < lazy && p - hh <= maxd) {
+            ZLONGEST(p, hh, 2, ms, ml);
+            if (ml <= 5 && (c->filtered || (ml == 3 && p - ms > 4096))) ml = 2;
+          }
+        }
+        ma = 1; p++;
+      }
+    }
+    if (ma && p >= n && !r->over && !r->bad) { u32 ad; if (zdecide(r, n - 1, 0, 0, &ad)) r->bad = 1; }      /* the literal still waiting at the end */
+  }
+#undef ZHASH
+#undef ZINSERT
+#undef ZLONGEST
+#undef ZWINDOW
+  free(head); free(prev);
+  if (!r->atok && !r->bad && (r->nextc != 0xFFFFFFFFu || r->cin != r->cend)) r->bad = 1;       /* corrections left over */
+  return 1;
+}
+
+static void zcfg_set(ZCfg *c, int func, int level, int filtered, int mem, int wbits)
+{
+  c->func = (u8)func; c->level = (u8)level; c->filtered = (u8)filtered; c->mem = (u8)mem; c->wbits = (u8)wbits;
+}
+static int zcfg_valid(const ZCfg *c)
+{
+  return c->func <= ZF_MINIZ && (c->func != ZF_MINIZ || c->level <= 2) && c->level >= 1 && c->level <= 9 && c->filtered <= 1 && c->mem >= 1 && c->mem <= 9 && c->wbits >= 9 && c->wbits <= 15;
+}
+
+/* Packing: finds the zlib settings whose choices agree best with the stream, by trying each on the start of the data.
+   Returns the number of disagreements of the best one there. */
+static size_t zcfg_find(ZParse *ps, ZCfg *best)
+{
+  int mems[9], nmem = 0, wbs[2], nwb = 0, lv[9];
+  const int w0 = (ps->zhdr[0] >> 4) + 8 < 9 ? 9 : (ps->zhdr[0] >> 4) + 8, flevel = ps->zhdr[1] >> 6;
+  for (size_t i = 0; i + 1 < ps->nb && !nmem; i++) {       /* zlib closes a block when its symbol buffer is full: a power of two minus one */
+    const u32 t0 = ps->b[i].ntok + 1;
+    if (ps->b[i].type && t0 >= 128 && t0 <= 32768 && !(t0 & (t0 - 1))) mems[nmem++] = bitlen(t0) - 7;
+  }
+  if (!nmem) { static const u8 all[9] = { 8, 9, 7, 6, 5, 4, 3, 2, 1 }; for (int i = 0; i < 9; i++) mems[nmem++] = all[i]; }   /* no full block to tell from */
+  wbs[nwb++] = w0;
+  if (w0 != 15) wbs[nwb++] = 15;                           /* a writer may have shrunk the header's window after the fact */
+  {                                                        /* levels in the order the header's hint suggests */
+    static const u8 ord[4][9] = { { 1, 2, 3, 4, 5, 6, 7, 8, 9 }, { 5, 4, 3, 2, 6, 1, 7, 8, 9 }, { 6, 5, 7, 4, 8, 9, 3, 2, 1 }, { 9, 7, 8, 6, 5, 4, 3, 2, 1 } };
+    for (int i = 0; i < 9; i++) lv[i] = ord[flevel][i];
+  }
+  ZRun r; ZCfg c;
+  size_t bestn = (size_t)-1;
+  const size_t stop = ps->n < ((size_t)1 << 17) ? ps->n : ((size_t)1 << 17);
+  zcfg_set(best, ZF_LEVEL, 6, 0, mems[0], wbs[0]);
+  for (int pass = 0; pass < 4 && bestn; pass++) {          /* 0: no matches at all, 1: runs only, 2: zlib's nine levels, 3: miniz's fastest */
+    if (pass == 0 && ps->nmatch) continue;
+    if (pass == 1 && (!ps->nmatch || !ps->alld1)) continue;
+    for (int mi = 0; mi < nmem && bestn; mi++) for (int wi = 0; wi < (pass == 2 ? nwb : 1) && bestn; wi++)
+      for (int li = 0; li < (pass == 2 ? 9 : (pass == 3 ? 2 : 1)) && bestn; li++) for (int fl = 0; fl < (pass == 2 && lv[li] >= 4 ? 2 : 1) && bestn; fl++) {
+        if (pass == 3 && (mi || wi)) continue;
+        zcfg_set(&c, pass == 0 ? ZF_HUFF : (pass == 1 ? ZF_RLE : (pass == 2 ? ZF_LEVEL : ZF_MINIZ)), pass == 2 ? lv[li] : (pass == 3 ? li + 1 : 1), pass == 2 ? !fl : 0, pass == 3 ? 8 : mems[mi], pass == 3 ? 15 : wbs[wi]);
+        memset(&r, 0, sizeof r);
+        r.c = &c; r.F = ps->F; r.n = ps->n; r.stop = stop; r.atok = ps->tok; r.blk = ps->b; r.nblk = ps->nb;
+        r.maxcor = bestn == (size_t)-1 ? ps->n : bestn - 1;
+        if (!zemu(&r)) return (size_t)-1;
+        if (!r.over && r.ncor < bestn) { bestn = r.ncor; *best = c; }
+      }
+  }
+  return bestn;
+}
+
+/* ---------- PNG: the pixel model ----------
+   Every byte of a pixel is predicted from the bytes already known around it: the one to the left (a), above (b),
+   above-left (c), and the same byte's neighbours in the row above. The prediction is the median of a, b and a + b - c
+   (as in JPEG-LS); for the second and later bytes of a pixel, the amount by which the byte before it missed its own
+   prediction is added, because colour channels move together. What is coded is how far the byte lies from the
+   prediction: a size class (one of 14, a 16-way symbol from the average of two context tables), then the bits inside
+   the class, then the sign. Palette images and bit depths below 8 are coded directly, half a byte at a time, in the
+   context of the bytes to the left and above. The filter byte in front of each row is a symbol of its own.
+   The tables and the coder are the ones the fast JPEG level uses. */
+typedef signed char i8;
+enum {                                  /* tables */
+  PG_T1 = 0,                            /* size class: byte of the pixel, energy around it, class of the byte before it in the pixel */
+  PG_T2 = PG_T1 + 8 * 24 * 4,           /* size class: byte of the pixel, class to the left, class above, class of the byte before it */
+  PG_TF = PG_T2 + 8 * 16 * 16 * 4,      /* filter type: the filter of the row above */
+  PG_DA = PG_TF + 8,                    /* mode B, distance: one of eight likely ones, or another */
+  PG_DB = PG_DA + 4,                    /* mode B, another distance: its bit length */
+  PG_LEN = PG_DB + 1,                   /* mode B, match length class: by the kind of distance */
+  PG_CI = PG_LEN + 9,                   /* mode C, which of the places found: by how many were found and where the two token-start places stand */
+  PG_CD = PG_CI + 36,                   /* mode C, a distance that was not found: its bit length */
+  PG_CS = PG_CD + 1,                    /* mode C, how much shorter than possible the match is */
+  PG_NCDF = PG_CS + 1,
+  PG_TH = PG_NCDF,                      /* palette and low bit depths: the high and the low half of a byte */
+  PG_TLO = PG_TH + 4096,
+  PG_NCDF_DIRECT = PG_TLO + 65536
+};
+enum {                                  /* single-bit slots */
+  PG_X = 0,                             /* bits inside a size class: byte of the pixel, class */
+  PG_S = PG_X + 8 * 16 * 40,            /* sign: byte of the pixel, signs of the misses before it, to the left and above, class */
+  PG_FL = PG_S + 8 * 9 * 16 * 3,        /* mode B: literal or match, by the literals since the last match */
+  PG_LX = PG_FL + 16,                   /* mode B: bits inside a length class */
+  PG_CF = PG_LX + 16 * 40,              /* mode C: literal or match, by the longest match found here, whether the next byte has a longer one, the token before, whether a token began with these bytes */
+  PG_CE = PG_CF + 128,                  /* mode C: whether the match is as long as it can be, by that length */
+  PG_CX = PG_CE + 8,                    /* mode C: bits inside a shortfall class */
+  PG_NBITS = PG_CX + 16 * 40
+};
+static const u8 PCB[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128, 0, 0 };          /* first value of each size class */
+static const u8 PCN[16] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 6, 0, 0, 0 };                  /* bits inside it (a miss of 128 is a class of its own) */
+static const u8 PLN[16] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 6, 7, 0, 0 };                  /* the same for match lengths, which go up to 255 + 3 */
+static const u16 CI_FLAT[16] = { 2047, 4094, 6141, 8188, 10235, 12282, 14329, 16376, 18423, 20470, 22517, 24564, 26611, 28658, 30705, 0x8000 };
+
+static int pcoder_init(Coder *z, int enc, const u8 *in, size_t il, int direct)
+{
+  const int nc = direct ? PG_NCDF_DIRECT : PG_NCDF;
+  memset(z, 0, sizeof *z);
+  z->enc = enc; z->in = in; z->il = il;
+  z->cd = (Cdf *)malloc(sizeof(Cdf) * (size_t)nc); z->bs = (u32 *)malloc(sizeof(u32) * PG_NBITS);
+  if (enc) z->rec = (u32 *)malloc(sizeof(u32) * REC_CAP);
+  if (!z->cd || !z->bs || (enc && !z->rec)) return 0;
+  for (int k = 0; k < PG_TF; k++) memcpy(z->cd[k].c, CI_SIZE, sizeof(Cdf));
+  for (int k = PG_TF; k < PG_DA; k++) memcpy(z->cd[k].c, CI_8, sizeof(Cdf));
+  for (int k = PG_DA; k < PG_LEN; k++) memcpy(z->cd[k].c, CI_FLAT, sizeof(Cdf));
+  for (int k = PG_LEN; k < PG_CD; k++) memcpy(z->cd[k].c, CI_SIZE, sizeof(Cdf));
+  memcpy(z->cd[PG_CD].c, CI_FLAT, sizeof(Cdf)); memcpy(z->cd[PG_CS].c, CI_SIZE, sizeof(Cdf));
+  for (int k = PG_NCDF; k < nc; k++) memcpy(z->cd[k].c, CI_FLAT, sizeof(Cdf));
+  for (int k = 0; k < PG_NBITS; k++) z->bs[k] = 0x80000000u;
+  z->xa = z->xa2 = z->xb = RANS_L;
+  if (!enc) {
+    z->dp = in; z->dend = in + il;
+    if (il > TAILB) z->dsafe = z->dend - TAILB; else tail_switch(z);
+  }
+  return 1;
+}
+static void pcoder_free(Coder *z) { free(z->cd); free(z->bs); free(z->rec); z->cd = NULL; z->bs = NULL; z->rec = NULL; }
+
+/* Between units of work (64 bytes, or 16 tokens in modes B and C): packing closes the chunk when its buffer is nearly full,
+   unpacking opens the next chunk when this one is used up. 0 when the coder cannot go on. */
+FINL int punit(Coder *z, FS *f, const int enc)
+{
+  if (enc) {
+    if ((size_t)(f->rp - z->rec) + MAXSYM > REC_CAP) {
+      z->nrec = (size_t)(f->rp - z->rec); chunk_flush(z); f->rp = z->rec; f->par = 0;
+      if (z->out.fail) return 0;
+    }
+    z->nblk++;
+  } else {
+    if (!z->nleft || f->ip > z->dsafe) {
+      z->xa = f->xa; z->xa2 = f->xa2; z->xb = f->xb; z->dp = f->ip;
+      if ((f->ip > z->dsafe && !tail_switch(z)) || (!z->nleft && !chunk_begin(z))) { z->bad = 1; return 0; }
+      f->xa = z->xa; f->xa2 = z->xa2; f->xb = z->xb; f->ip = z->dp;
+    }
+    z->nleft--;
+  }
+  return 1;
+}
+FINL void pfs_open(FS *f, Coder *z, const int enc) { f->xa = z->xa; f->xa2 = z->xa2; f->xb = z->xb; f->par = 0; f->ip = z->dp; f->rp = enc ? z->rec : NULL; }
+/* The end of a coded stream. Packing writes the last chunk; unpacking checks that the data ended exactly here. */
+static void pfs_close(FS *f, Coder *z, const int enc)
+{
+  if (enc) { z->nrec = (size_t)(f->rp - z->rec); chunk_flush(z); return; }
+  z->xa = f->xa; z->xa2 = f->xa2; z->xb = f->xb; z->dp = f->ip;
+  if (z->nleft || z->xa != RANS_L || z->xa2 != RANS_L || z->xb != RANS_L || z->dp != z->dend) z->bad = 1;
+}
+
+typedef struct {
+  Cdf *cd; u32 *bs; u8 *U;                        /* tables; the pixel bytes of the whole image, each row behind its filter byte */
+  int bpp, direct; i8 src[8];                     /* src: which earlier byte of the pixel a byte leans on, or -1 */
+  size_t pos0, rb, stride; int up;                /* the current row: where it starts, its bytes, whether the row above may be looked at */
+  u8 *ec, *ep; i8 *rc, *rp; void *rowmem;         /* per byte of the current and the previous row: size class, signed miss */
+  i16 m[8];                                       /* this pixel: how far each byte was from its prediction before the lean */
+} PX;
+
+static int px_init(PX *p, const Png *g, Coder *z, u8 *U)
+{
+  const size_t rbmax = (size_t)(((u64)g->w * (u64)g->chans * (u64)g->depth + 7) / 8) + 2;
+  memset(p, 0, sizeof *p);
+  p->cd = z->cd; p->bs = z->bs; p->U = U; p->bpp = g->bpp; p->direct = g->ctype == 3 || g->depth < 8;
+  for (int k = 0; k < 8; k++) p->src[k] = -1;
+  if (g->depth == 8 && (g->ctype == 2 || g->ctype == 6)) { p->src[1] = 0; p->src[2] = 1; }
+  else if (g->depth == 16) {
+    for (int k = 1; k < g->bpp; k += 2) p->src[k] = (i8)(k - 1);                 /* a low byte leans on its high byte */
+    if (g->ctype == 2 || g->ctype == 6) { p->src[2] = 0; p->src[4] = 2; }
+  }
+  p->rowmem = calloc(rbmax, 4);
+  if (!p->rowmem) return 0;
+  p->ec = (u8 *)p->rowmem; p->ep = p->ec + rbmax; p->rc = (i8 *)(p->ep + rbmax); p->rp = p->rc + rbmax;
+  return 1;
+}
+FINL void px_row_begin(PX *p, size_t pos0, size_t rb, int up)
+{
+  u8 *t = p->ec; p->ec = p->ep; p->ep = t;
+  i8 *s = p->rc; p->rc = p->rp; p->rp = s;
+  p->pos0 = pos0; p->rb = rb; p->stride = rb + 1; p->up = up;
+}
+
+/* One byte of a row, x counted from 1; ch is its place in the pixel. coded 0: the value is already known (mode B, inside a match)
+   and only the model's memory of it is updated. */
+FINL void px_byte(PX *p, FS *f, Coder *z, const int enc, const int coded, const size_t x, const int ch)
+{
+  u8 *U = p->U; const size_t q = p->pos0 + x; const int bpp = p->bpp, up = p->up, hasa = x > (size_t)bpp;
+  if (p->direct) {
+    if (coded) {
+      const int a = hasa ? U[q - bpp] : -1, b = up ? U[q - p->stride] : -1;
+      const u32 h = ((u32)(a + 1) * 0x9E3779B1u) ^ ((u32)(b + 1) * 0x85EBCA6Bu);
+      const int hi = fsym1(f, enc, enc ? U[q] >> 4 : 0, p->cd + PG_TH + (h >> 20));
+      const int lo = fsym1(f, enc, enc ? U[q] & 15 : 0, p->cd + PG_TLO + (((h >> 16) ^ ((u32)hi * 0x1F3Bu)) & 0xFFFF));
+      if (!enc) U[q] = (u8)(hi * 16 + lo);
+    }
+    return;
+  }
+  const int a = hasa ? U[q - bpp] : -1;
+  int b = -1, c = -1, d = -1, P, en = 0;
+  if (up) { const u8 *v = U + q - p->stride; b = v[0]; if (hasa) c = v[-bpp]; d = x + (size_t)bpp <= p->rb ? v[bpp] : b; }
+  if (a < 0) P = b < 0 ? 0 : b;
+  else if (b < 0) P = a;
+  else { const int mx = a > b ? a : b, mn = a < b ? a : b; P = c >= mx ? mn : (c <= mn ? mx : a + b - c); }
+  const int Ps = P, s = p->src[ch];
+  if (s >= 0) { P += p->m[s]; P = P < 0 ? 0 : (P > 255 ? 255 : P); }
+  if (b >= 0) { en = iabs(b - d); if (c >= 0) en += iabs(a - c) + iabs(b - c); }
+  const int ea = hasa ? p->ec[x - bpp] : 0, eb = up ? p->ep[x] : 0, ecx = s >= 0 ? imin(p->ec[x - ch + s], 3) : 0;
+  int r = 0, am = 0, cls = 0;
+  if (enc || !coded) { r = (i8)(u8)(U[q] - P); am = iabs(r); cls = PRC[am]; }
+  if (coded) {
+    cls = fsym2(f, enc, cls, p->cd + PG_T1 + (ch * 24 + PEQ[en]) * 4 + ecx, p->cd + PG_T2 + ((ch * 16 + ea) * 16 + eb) * 4 + ecx);
+    if (cls > 13) { z->bad = 1; cls = 0; }
+    const int nb = PCN[cls];
+    if (nb) am = fextra(f, enc, am - PCB[cls], p->bs + PG_X + (ch * 16 + cls) * 40, nb, PCB[cls]);
+    else if (!enc) am = PCB[cls];
+    if (am && am < 128) {
+      const int s1 = s >= 0 ? sg3(p->rc[x - ch + s]) : 1, s2 = hasa ? sg3(p->rc[x - bpp]) : 1, s3 = up ? sg3(p->rp[x]) : 1;
+      const int neg = fbit(f, enc, r < 0, p->bs + PG_S + ((ch * 9 + s1 * 3 + s2) * 16 + cls) * 3 + s3);
+      if (!enc) r = neg ? -am : am;
+    } else if (!enc) r = am ? -128 : 0;
+    if (!enc) U[q] = (u8)(P + r);
+  }
+  p->ec[x] = (u8)cls; p->rc[x] = (i8)r; p->m[ch] = (i16)(U[q] - Ps);
+}
+
+/* ---------- PNG, mode A: all pixels, in bands of rows that are coded independently ---------- */
+typedef struct { const Png *g; u8 *U; } PJob;
+typedef struct {
+  const PJob *job; int enc, state;
+  u32 y0, y1;                                     /* rows; an interlaced image is one band holding every pass */
+  const u8 *in; size_t il;
+  Coder z;
+} PBand;
+
+FINL int prow_code(PX *p, FS *f, Coder *z, const int enc, u32 *cnt)
+{
+  u8 *U = p->U; const int bpp = p->bpp;
+  if (!((*cnt)++ & 63) && !punit(z, f, enc)) return 0;
+  const int ft = fsym1(f, enc, enc ? U[p->pos0] : 0, p->cd + PG_TF + (p->up ? imin(U[p->pos0 - p->stride], 5) : 6));
+  if (!enc) { if (ft > 4) { z->bad = 1; return 0; } U[p->pos0] = (u8)ft; }
+  for (size_t x = 1; x <= p->rb; x += (size_t)bpp)
+    for (int ch = 0; ch < bpp; ch++) {
+      if (!((*cnt)++ & 63) && !punit(z, f, enc)) return 0;
+      px_byte(p, f, z, enc, 1, x + (size_t)ch, ch);
+    }
+  return !z->bad;
+}
+FINL void pband_rows(PBand *b, const int enc)
+{
+  const Png *g = b->job->g; Coder *z = &b->z; PX px; FS f; u32 cnt = 0;
+  px.rowmem = NULL;
+  if (!pcoder_init(z, enc, b->in, b->il, g->ctype == 3 || g->depth < 8) || !px_init(&px, g, z, b->job->U)) { pcoder_free(z); free(px.rowmem); b->state = BAND_NOMEM; return; }
+  pfs_open(&f, z, enc);
+  if (!g->interlace) {
+    const size_t rb = (size_t)(((u64)g->w * (u64)g->chans * (u64)g->depth + 7) / 8);
+    for (u32 y = b->y0; y < b->y1; y++) { px_row_begin(&px, (size_t)y * (rb + 1), rb, y > b->y0); if (!prow_code(&px, &f, z, enc, &cnt)) break; }
+  } else {
+    PRow r;
+    for (int more = prow_first(g, &r); more; more = prow_next(g, &r)) { px_row_begin(&px, r.pos, r.rb, r.y > 0); if (!prow_code(&px, &f, z, enc, &cnt)) break; }
+  }
+  if (!z->bad && !z->out.fail) pfs_close(&f, z, enc);
+  b->state = z->out.fail ? BAND_NOMEM : (z->bad ? BAND_BAD : BAND_OK);
+  pcoder_free(z); free(px.rowmem);
+}
+static NOINL void pband_enc(PBand *b) { pband_rows(b, 1); }
+static NOINL void pband_dec(PBand *b) { pband_rows(b, 0); }
+static void pband_task(void *v) { PBand *b = (PBand *)v; if (b->enc) pband_enc(b); else pband_dec(b); }
+
+/* ---------- PNG, mode B: the stream's own literals and matches ----------
+   Token by token: a bit says literal or match. A literal byte goes through the pixel model. A match is its distance,
+   first as one of eight likely ones (the last two used, one pixel, one row, a row minus or plus a pixel, two pixels,
+   two rows) or as bit length plus raw bits, and then its length as a size class plus bits. Bytes inside a match are
+   copied; the model is only told about them. The bytes of a stored block are literals without the bit. */
+typedef struct {
+  const Png *g; int enc, state;
+  u8 *F, *U; size_t n;
+  const ZBlk *blk; size_t nblk;
+  u8 *tok; size_t tlen;                           /* packing: the tokens; unpacking: where they are written */
+  const u8 *in; size_t il;
+  Coder z;
+} PTok;
+typedef struct { PX px; PRow r; size_t x; int ch, more, ft; u8 *F; } PWalk;
+
+/* The next byte in stream order: a filter byte or a byte of a row. coded 0: its filtered value is already known. */
+FINL void pwalk_byte(PWalk *wk, const Png *g, FS *f, Coder *z, const int enc, const int coded)
+{
+  PX *p = &wk->px; u8 *U = p->U, *F = wk->F; const size_t q = p->pos0 + wk->x; const int bpp = p->bpp;
+  if (wk->x == 0) {
+    int ft;
+    if (coded) ft = fsym1(f, enc, enc ? U[q] : 0, p->cd + PG_TF + (p->up ? imin(U[q - p->stride], 5) : 6));
+    else ft = enc ? U[q] : F[q];
+    if (ft > 4) { z->bad = 1; ft = 0; }
+    if (!enc) { U[q] = (u8)ft; F[q] = (u8)ft; }
+    wk->ft = ft; wk->x = 1; wk->ch = 0;
+    return;
+  }
+  if (enc) px_byte(p, f, z, enc, coded, wk->x, wk->ch);
+  else {
+    const int hasa = wk->x > (size_t)bpp;
+    const int a = hasa ? U[q - bpp] : 0, b = p->up ? U[q - p->stride] : 0, c = (p->up && hasa) ? U[q - p->stride - bpp] : 0;
+    const int pr = png_fpred(wk->ft, a, b, c);
+    if (coded) { px_byte(p, f, z, enc, 1, wk->x, wk->ch); F[q] = (u8)(U[q] - pr); }
+    else { U[q] = (u8)(F[q] + pr); px_byte(p, f, z, enc, 0, wk->x, wk->ch); }
+  }
+  if (++wk->ch == bpp) wk->ch = 0;
+  if (++wk->x > p->rb) {
+    wk->more = prow_next(g, &wk->r);
+    if (wk->more) px_row_begin(p, wk->r.pos, wk->r.rb, wk->r.y > 0);
+    wk->x = 0;
+  }
+}
+
+FINL void pb_run(PTok *b, const int enc)
+{
+  const Png *g = b->g; Coder *z = &b->z; FS f; PWalk wk; u8 *F = b->F; const size_t n = b->n;
+  wk.px.rowmem = NULL;
+  if (!pcoder_init(z, enc, b->in, b->il, g->ctype == 3 || g->depth < 8) || !px_init(&wk.px, g, z, b->U)) { pcoder_free(z); free(wk.px.rowmem); b->state = BAND_NOMEM; return; }
+  pfs_open(&f, z, enc);
+  wk.more = prow_first(g, &wk.r); wk.x = 0; wk.ch = 0; wk.ft = 0; wk.F = F;
+  px_row_begin(&wk.px, wk.r.pos, wk.r.rb, 0);
+  size_t pos = 0; u32 cnt = 0, litrun = 0, last = 0, last2 = 0;
+  u8 *tp = b->tok;
+  for (size_t bi = 0; bi < b->nblk && !z->bad; bi++) {
+    const ZBlk *k = &b->blk[bi];
+    if (k->kind == ZK_STORED) {
+      if (k->ntok > n - pos) { z->bad = 1; break; }
+      for (u32 i = 0; i < k->ntok; i++, pos++) {
+        if (!(cnt++ & 15) && !punit(z, &f, enc)) goto out;
+        pwalk_byte(&wk, g, &f, z, enc, 1);
+        if (!enc) *tp++ = 0; else tp++;
+      }
+      continue;
+    }
+    for (u32 t = 0; t < k->ntok && !z->bad; t++) {
+      u32 len = 0, dist = 0;
+      if (!(cnt++ & 15) && !punit(z, &f, enc)) goto out;
+      if (enc) tp += tok_get(tp, &len, &dist);
+      if (!fbit(&f, enc, len != 0, z->bs + PG_FL + (litrun < 15 ? litrun : 15))) {
+        if (pos >= n) { z->bad = 1; break; }
+        pwalk_byte(&wk, g, &f, z, enc, 1);
+        if (!enc) *tp++ = 0;
+        pos++; litrun++;
+        continue;
+      }
+      const u32 st = (u32)wk.px.stride, bp = (u32)g->bpp;
+      const u32 S[8] = { last, last2, bp, st, st - bp, st + bp, 2 * bp, 2 * st };
+      int sa = 8;
+      if (enc) for (int i = 7; i >= 0; i--) if (S[i] == dist) sa = i;
+      sa = fsym1(&f, enc, sa, z->cd + PG_DA + (litrun < 3 ? litrun : 3));
+      if (sa < 8) { if (!enc) dist = S[sa]; }
+      else if (sa == 8) {
+        const int nb = fsym1(&f, enc, enc ? bitlen(dist - 1) : 0, z->cd + PG_DB);
+        u32 v = nb ? 1 : 0;
+        for (int i = nb - 2; i >= 0; i--) v = v * 2 + (u32)fraw(&f, enc, enc ? (int)(((dist - 1) >> i) & 1) : 0);
+        if (!enc) dist = v + 1;
+      } else { z->bad = 1; break; }
+      int lc = (int)len - 3, cls = enc ? (lc < 128 ? PRC[lc] : 13) : 0;
+      cls = fsym1(&f, enc, cls, z->cd + PG_LEN + sa);
+      if (cls > 13) { z->bad = 1; break; }
+      if (PLN[cls]) lc = fextra(&f, enc, lc - PCB[cls], z->bs + PG_LX + cls * 40, PLN[cls], PCB[cls]);
+      else if (!enc) lc = PCB[cls];
+      if (!enc) {
+        len = (u32)lc + 3;
+        if (!dist || dist > pos || len > n - pos) { z->bad = 1; break; }
+        tp += tok_put(tp, len, dist);
+      }
+      for (u32 i = 0; i < len; i++, pos++) {
+        if (!enc) F[pos] = F[pos - dist];
+        pwalk_byte(&wk, g, &f, z, enc, 0);
+      }
+      if (dist != last) { last2 = last; last = dist; }
+      litrun = 0;
+    }
+  }
+  if (!z->bad && pos != n) z->bad = 1;
+  if (!z->bad && !z->out.fail) pfs_close(&f, z, enc);
+out:
+  if (!enc) b->tlen = (size_t)(tp - b->tok);
+  b->state = z->out.fail ? BAND_NOMEM : (z->bad ? BAND_BAD : BAND_OK);
+  pcoder_free(z); free(wk.px.rowmem);
+}
+static NOINL void pb_enc(PTok *b) { pb_run(b, 1); }
+static NOINL void pb_dec(PTok *b) { pb_run(b, 0); }
+
+/* ---------- PNG, mode C: all pixels, and the stream's tokens described against a search of the data ----------
+   For a stream that zlib did not write. The pixels are coded as in mode A, so the unpacker knows every filtered byte
+   before it reads a token. Both sides then run the same search at each token's start: the earlier places where the next
+   bytes occur (hash chains over the last 32768 bytes; the six longest matches are kept), sorted longest match first. A token is then: literal or match (one bit, whose context is the longest match found here and whether
+   the next byte would give a longer one, which is what a lazy compressor looks at); which place on the list (nearly
+   always the first; a place not on the list is given as a plain distance); and whether the match runs as far as it
+   can (nearly always; otherwise how much shorter). */
+typedef struct { u32 pos; u16 len; } ZCand;
+typedef struct { const u8 *F; size_t n, ins; u32 *h3, *p3, *h4, *p4, *hq, *hq3; } ZFind;     /* two hash chains, by the next three bytes and by the next four; hq, hq3: the last token that started with these four, or three, bytes */
+FINL u32 zf_hash3(const u8 *p) { return (((u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16)) * 2654435761u) >> 16; }
+FINL u32 zf_hash4(const u8 *p) { return (rd_u32(p) * 2654435761u) >> 16; }
+static int zfind_init(ZFind *f, const u8 *F, size_t n)
+{
+  f->F = F; f->n = n; f->ins = 0;
+  f->h3 = (u32 *)calloc(65536, sizeof(u32)); f->p3 = (u32 *)calloc(32768, sizeof(u32));
+  f->h4 = (u32 *)calloc(65536, sizeof(u32)); f->p4 = (u32 *)calloc(32768, sizeof(u32)); f->hq = (u32 *)calloc(65536, sizeof(u32)); f->hq3 = (u32 *)calloc(65536, sizeof(u32));
+  return f->h3 && f->p3 && f->h4 && f->p4 && f->hq && f->hq3;
+}
+static void zfind_free(ZFind *f) { free(f->h3); free(f->p3); free(f->h4); free(f->p4); free(f->hq); free(f->hq3); }
+#define ZNC 6                                /* places kept from the search; the two token-start places and the nearest one may be added to them */
+#define ZSTEPS 128                           /* steps along the four-byte chain */
+#define ZLOOK 32                             /* steps when only asking whether the next byte has a longer match */
+/* The places for position p: up to 128 steps along the four-byte chain, keeping the ZNC longest matches (equal lengths stay
+   nearest first), then the three-byte chain for matches of exactly three. *near: the nearest place of all, or 0 - 1. */
+static int zfind(ZFind *f, size_t p, ZCand *out, ZCand *near)
+{
+  const u8 *F = f->F; const size_t n = f->n;
+  near->pos = 0xFFFFFFFFu; near->len = 0;
+  if (n - p < 3) return 0;
+  for (; f->ins < p; f->ins++) {
+    const size_t i = f->ins; const u32 a = zf_hash3(F + i);
+    f->p3[i & 32767] = f->h3[a]; f->h3[a] = (u32)i + 1;
+    if (n - i >= 4) { const u32 b = zf_hash4(F + i); f->p4[i & 32767] = f->h4[b]; f->h4[b] = (u32)i + 1; }
+  }
+  const int maxl = n - p < 258 ? (int)(n - p) : 258;
+  int k = 0, steps, need = 0;                      /* need: once the list is full, a place must match beyond this many bytes to get on it */
+  u32 cur;
+  if (maxl >= 4) {
+    const u32 v = rd_u32(F + p);
+    for (cur = f->h4[zf_hash4(F + p)], steps = ZSTEPS; cur && steps; steps--) {
+      const size_t c = cur - 1;
+      if (p - c > 32768) break;
+      if (rd_u32(F + c) == v && (!need || F[c + need] == F[p + need])) {
+        const int len = 4 + zcommon(F + p + 4, F + c + 4, maxl - 4);
+        if (near->pos == 0xFFFFFFFFu) { near->pos = (u32)c; near->len = (u16)len; }
+        if (k < ZNC || len > out[ZNC - 1].len) {
+          int i = k < ZNC ? k++ : ZNC - 1;
+          while (i > 0 && out[i - 1].len < len) { out[i] = out[i - 1]; i--; }
+          out[i].pos = (u32)c; out[i].len = (u16)len;
+          if (len >= maxl) break;
+          if (k == ZNC) need = out[ZNC - 1].len;
+        }
+      } else if (near->pos == 0xFFFFFFFFu && rd_u32(F + c) == v) { near->pos = (u32)c; near->len = (u16)(4 + zcommon(F + p + 4, F + c + 4, maxl - 4)); }
+      const u32 nx = f->p4[c & 32767];
+      if (nx >= cur) break;                        /* that slot has been reused since: the chain ends here */
+      cur = nx;
+    }
+  }
+  int three = 0;
+  for (cur = f->h3[zf_hash3(F + p)], steps = 16; cur && steps && k < ZNC && three < 2; steps--) {
+    const size_t c = cur - 1;
+    if (p - c > 32768) break;
+    if (F[c] == F[p] && F[c + 1] == F[p + 1] && F[c + 2] == F[p + 2] && (maxl < 4 || F[c + 3] != F[p + 3])) {
+      out[k].pos = (u32)c; out[k].len = 3; k++; three++;
+      if (near->pos == 0xFFFFFFFFu || c > near->pos) { near->pos = (u32)c; near->len = 3; }
+    }
+    const u32 nx = f->p3[c & 32767];
+    if (nx >= cur) break;
+    cur = nx;
+  }
+  return k;
+}
+/* Whether position p has a match longer than `than` bytes among the first ZLOOK places of its four-byte chain. A compressor that
+   looks one byte ahead before taking a match (lazy matching) drops the match when it does. */
+static int zlonger(ZFind *f, size_t p, int than)
+{
+  const u8 *F = f->F; const size_t n = f->n;
+  if (n - p < 4 || (size_t)than >= n - p || than >= 258) return 0;
+  for (; f->ins < p; f->ins++) {
+    const size_t i = f->ins; const u32 a = zf_hash3(F + i);
+    f->p3[i & 32767] = f->h3[a]; f->h3[a] = (u32)i + 1;
+    if (n - i >= 4) { const u32 b = zf_hash4(F + i); f->p4[i & 32767] = f->h4[b]; f->h4[b] = (u32)i + 1; }
+  }
+  const u32 v = rd_u32(F + p); u32 cur = f->h4[zf_hash4(F + p)];
+  for (int steps = ZLOOK; cur && steps; steps--) {
+    const size_t c = cur - 1;
+    if (p - c > 32768) break;
+    if (F[c + than] == F[p + than] && rd_u32(F + c) == v && 4 + zcommon(F + p + 4, F + c + 4, than + 1 - 4) > than) return 1;
+    const u32 nx = f->p4[c & 32767];
+    if (nx >= cur) break;
+    cur = nx;
+  }
+  return 0;
+}
+FINL int zcand_front(ZCand *l, int k, ZCand x, int at)     /* brings place x to index `at` of the list (adding it if it is not there); the longest stays first */
+{
+  int j = -1;
+  for (int i = 0; i < k; i++) if (l[i].pos == x.pos) j = i;
+  if (j < 0) { j = k++; l[j] = x; }
+  if (j > at) { const ZCand t = l[j]; for (int i = j; i > at; i--) l[i] = l[i - 1]; l[at] = t; }
+  return k;
+}
+/* At a token's start: reorder the places so that the ones a hurried compressor would take come right after the longest.
+   A compressor that only remembers where its tokens began can find nothing but the last token that began with the same
+   bytes: with the same four (*q4) or, for one that keys its table on three bytes, the same three (*q3). After those comes
+   the nearest place of all. Also notes this token's start. *q4 and *q3: 0 if there is no such token (for *q3 also when it
+   is the same place as *q4's), 1 if it is the longest match too, 2 if it now stands behind the longest.
+   The list has room for ZNC + 3 places. */
+static int zprefer(ZFind *f, size_t p, ZCand *l, int k, ZCand near, int *q4, int *q3)
+{
+  const u8 *F = f->F; const size_t n = f->n; const int maxl = n - p < 258 ? (int)(n - p) : 258;
+  int slot = 1; u32 p4 = 0xFFFFFFFFu;
+  *q4 = 0; *q3 = 0;
+  if (n - p >= 4) {
+    const u32 h = zf_hash4(F + p), q = f->hq[h];
+    f->hq[h] = (u32)p + 1;
+    if (q && p - (q - 1) <= 32768 && rd_u32(F + q - 1) == rd_u32(F + p)) {
+      ZCand x; x.pos = q - 1; x.len = (u16)(4 + zcommon(F + p + 4, F + q - 1 + 4, maxl - 4));
+      k = zcand_front(l, k, x, slot < k ? slot : k);
+      *q4 = l[0].pos == x.pos ? 1 : 2; p4 = x.pos;
+      if (*q4 == 2) slot++;
+    }
+  }
+  if (n - p >= 3) {
+    const u32 h = zf_hash3(F + p), q = f->hq3[h];
+    f->hq3[h] = (u32)p + 1;
+    if (q && q - 1 != p4 && p - (q - 1) <= 32768 && F[q - 1] == F[p] && F[q] == F[p + 1] && F[q + 1] == F[p + 2]) {
+      ZCand x; x.pos = q - 1; x.len = (u16)(3 + zcommon(F + p + 3, F + q - 1 + 3, maxl - 3));
+      k = zcand_front(l, k, x, slot < k ? slot : k);
+      *q3 = l[0].pos == x.pos ? 1 : 2;
+      if (*q3 == 2) slot++;
+    }
+  }
+  if (near.pos != 0xFFFFFFFFu) k = zcand_front(l, k, near, slot < k ? slot : k);
+  return k;
+}
+FINL int zlbk(int l) { return l < 3 ? 0 : (l == 3 ? 1 : (l == 4 ? 2 : (l <= 6 ? 3 : (l <= 10 ? 4 : (l <= 20 ? 5 : (l <= 64 ? 6 : 7)))))); }
+
+typedef struct {
+  int enc, state;
+  const u8 *F; size_t n;
+  const ZBlk *blk; size_t nblk;
+  u8 *tok; size_t tlen;                           /* packing: the tokens; unpacking: where they are written */
+  const u8 *in; size_t il;
+  Coder z;
+} PCtok;
+
+FINL void pc_run(PCtok *b, const int enc)
+{
+  Coder *z = &b->z; FS f; ZFind zf; ZCand c0[ZNC + 3], n0; const u8 *F = b->F; const size_t n = b->n;
+  if (!zfind_init(&zf, F, n) || !pcoder_init(z, enc, b->in, b->il, 0)) { zfind_free(&zf); pcoder_free(z); b->state = BAND_NOMEM; return; }
+  pfs_open(&f, z, enc);
+  size_t pos = 0; u32 cnt = 0; int prevm = 0;
+  u8 *tp = b->tok;
+  for (size_t bi = 0; bi < b->nblk && !z->bad; bi++) {
+    const ZBlk *bk = &b->blk[bi];
+    if (bk->kind == ZK_STORED) {                  /* no tokens to describe */
+      if (bk->ntok > n - pos) { z->bad = 1; break; }
+      if (!enc) memset(tp, 0, bk->ntok);
+      tp += bk->ntok; pos += bk->ntok; prevm = 0;
+      continue;
+    }
+    for (u32 t = 0; t < bk->ntok; t++) {
+      u32 len = 0, dist = 0;
+      if (!(cnt++ & 15) && !punit(z, &f, enc)) goto out;
+      if (pos >= n) { z->bad = 1; break; }
+      if (enc) tp += tok_get(tp, &len, &dist);
+      int k = zfind(&zf, pos, c0, &n0), q4, q3;
+      const int lb = k ? c0[0].len : 0, nx = lb >= 3 && pos + 1 < n ? zlonger(&zf, pos + 1, lb) : 0;
+      k = zprefer(&zf, pos, c0, k, n0, &q4, &q3);
+      if (!fbit(&f, enc, len != 0, z->bs + PG_CF + ((zlbk(lb) * 2 + nx) * 2 + prevm) * 4 + (q4 != 0) + 2 * (q3 != 0))) {
+        if (!enc) *tp++ = 0;
+        pos++; prevm = 0;
+        continue;
+      }
+      int idx = 15, lc;
+      if (enc) for (int i = 0; i < k; i++) if (c0[i].pos + dist == pos) { idx = i; break; }
+      if (k) idx = fsym1(&f, enc, idx, z->cd + PG_CI + (q4 * 3 + q3) * 4 + (k < 4 ? k - 1 : 3));
+      if (idx < 15) {
+        if (idx >= k) { z->bad = 1; break; }
+        if (!enc) dist = (u32)(pos - c0[idx].pos);
+        lc = c0[idx].len;
+      } else {
+        const int nb = fsym1(&f, enc, enc ? bitlen(dist - 1) : 0, z->cd + PG_CD);
+        u32 v = nb ? 1 : 0;
+        for (int i = nb - 2; i >= 0; i--) v = v * 2 + (u32)fraw(&f, enc, enc ? (int)(((dist - 1) >> i) & 1) : 0);
+        if (!enc) dist = v + 1;
+        if (dist > pos) { z->bad = 1; break; }
+        lc = zcommon(F + pos, F + pos - dist, n - pos < 258 ? (int)(n - pos) : 258);
+      }
+      if (lc < 3 || (enc && len > (u32)lc)) { z->bad = 1; break; }
+      if (fbit(&f, enc, len == (u32)lc, z->bs + PG_CE + zlbk(lc))) { if (!enc) len = (u32)lc; }
+      else {
+        int sh = lc - (int)len, cls = enc ? (sh < 128 ? PRC[sh] : 13) : 0;
+        cls = fsym1(&f, enc, cls, z->cd + PG_CS);
+        if (cls > 13) { z->bad = 1; break; }
+        if (PLN[cls]) sh = fextra(&f, enc, sh - PCB[cls], z->bs + PG_CX + cls * 40, PLN[cls], PCB[cls]);
+        else if (!enc) sh = PCB[cls];
+        if (!enc) { if (sh < 1 || sh > lc - 3) { z->bad = 1; break; } len = (u32)(lc - sh); }
+      }
+      if (!enc) tp += tok_put(tp, len, dist);
+      pos += len; prevm = 1;
+    }
+  }
+  if (!z->bad && pos != n) z->bad = 1;
+  if (!z->bad && !z->out.fail) pfs_close(&f, z, enc);
+out:
+  if (!enc) b->tlen = (size_t)(tp - b->tok);
+  b->state = z->out.fail ? BAND_NOMEM : (z->bad ? BAND_BAD : BAND_OK);
+  pcoder_free(z); zfind_free(&zf);
+}
+static NOINL void pc_enc(PCtok *b) { pc_run(b, 1); }
+static NOINL void pc_dec(PCtok *b) { pc_run(b, 0); }
+
+/* ---------- running tasks on several threads ---------- */
+#ifndef IMGPACK_NO_THREADS
+typedef struct { char *items; size_t isz; int n, next; void (*fn)(void *); pthread_mutex_t mu; } TPool;
+static void *tpool_worker(void *arg)
+{
+  TPool *p = (TPool *)arg;
+  for (;;) {
+    pthread_mutex_lock(&p->mu);
+    const int i = p->next < p->n ? p->next++ : -1;
+    pthread_mutex_unlock(&p->mu);
+    if (i < 0) return NULL;
+    p->fn(p->items + (size_t)i * p->isz);
+  }
+}
+#endif
+static void run_tasks(void *items, size_t isz, int n, int threads, void (*fn)(void *))
+{
+#ifndef IMGPACK_NO_THREADS
+  const int want = threads < n ? threads : n;
+  TPool p; p.items = (char *)items; p.isz = isz; p.n = n; p.next = 0; p.fn = fn;
+  if (want > 1 && pthread_mutex_init(&p.mu, NULL) == 0) {
+    pthread_t th[64]; int started = 0;
+    for (int i = 1; i < want && started < 64; i++) if (pthread_create(&th[started], NULL, tpool_worker, &p) == 0) started++;
+    tpool_worker(&p);
+    for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+    pthread_mutex_destroy(&p.mu);
+    return;
+  }
+#else
+  (void)threads;
+#endif
+  for (int i = 0; i < n; i++) fn((char *)items + (size_t)i * isz);
+}
+
+/* ---------- PNG: the chunk ----------
+   u32 length, bytes     everything before the first IDAT chunk (signature, IHDR, any other chunks)
+   u32 length, bytes     everything after the last IDAT chunk, up to the end of IEND
+   u32 IDAT chunks, u32 their size (all but the last), or 0xFFFFFFFF followed by every size
+   2 bytes zlib header, u8 the padding bits after the last block, u8 mode
+   mode 0 (A): u8 strategy, level, filtered, memory level, window bits | u32 length, corrections | u32 length, block table | pixels
+   mode 1 (B): u32 length, block table | u32 length, coded tokens and literals
+   mode 2 (C): u32 length, block table | u32 length, coded tokens | pixels
+   pixels:     u8 bands | per band u32 coded length | the bands
+   Block table: u8 1, count (the blocks are zlib's own: full symbol buffers, fixed or dynamic as zlib would choose)
+             or u8 0, count, then per block: tokens, u8 kind (+128: a byte of padding bits follows; +64: miniz began a new
+                piece of input here), and for kept headers their bit count and bits. Counts are 7 bits per byte, lowest
+                first, the top bit meaning more follow. */
+static void png_put_table(Buf *bt, const ZBlk *b, size_t nb, int regular, int pieces)
+{
+  buf_put(bt, (u8)regular); buf_var(bt, (u32)nb);
+  if (regular) return;
+  for (size_t i = 0; i < nb; i++) {
+    buf_var(bt, b[i].ntok); buf_put(bt, (u8)(b[i].kind | (b[i].padv ? 128 : 0) | (pieces && b[i].piece ? 64 : 0)));
+    if (b[i].padv) buf_put(bt, b[i].padv);
+    if (b[i].kind == ZK_RAW) { buf_var(bt, b[i].hlen); buf_write(bt, b[i].hraw, ((size_t)b[i].hlen + 7) / 8); }
+  }
+}
+/* Unpacking: the block table. ntot and bn are for a regular table: all the tokens, and how many fill a block.
+   NULL with *err 1 if it is not valid, NULL with *err 0 if memory ran out. */
+static ZBlk *png_get_table(const u8 *t, size_t tl, size_t *nbp, int allow_regular, u32 ntot, u32 bn, int *err)
+{
+  const u8 *q = t, *end = t + tl; u32 nb, v;
+  *err = 1;
+  if (tl < 2) return NULL;
+  const int regular = *q++;
+  if (regular > 1 || (regular && !allow_regular) || !rd_var(&q, end, &nb) || !nb) return NULL;
+  if (regular ? (q != end || (u64)(nb - 1) * bn > ntot) : nb > tl) return NULL;
+  ZBlk *b = (ZBlk *)calloc(nb, sizeof(ZBlk));
+  if (!b) { *err = 0; return NULL; }
+  for (u32 i = 0; i < nb; i++) {
+    if (regular) { b[i].kind = ZK_AUTO; b[i].ntok = i + 1 < nb ? bn : ntot - (nb - 1) * bn; continue; }
+    if (!rd_var(&q, end, &v) || q >= end) { free(b); return NULL; }
+    const int kb = *q++;
+    b[i].ntok = v; b[i].kind = (u8)(kb & 63); b[i].piece = (u8)((kb >> 6) & 1);
+    if (b[i].kind > ZK_RAW) { free(b); return NULL; }
+    if (kb & 128) { if (q >= end) { free(b); return NULL; } b[i].padv = *q++; }
+    if (b[i].kind == ZK_RAW) {
+      if (!rd_var(&q, end, &v) || v > 8192 || ((size_t)v + 7) / 8 > (size_t)(end - q)) { free(b); return NULL; }
+      b[i].hlen = v; b[i].hraw = q; q += ((size_t)v + 7) / 8;
+    }
+  }
+  if (q != end) { free(b); return NULL; }
+  *nbp = nb; *err = 0;
+  return b;
+}
+
+static int png_pick_bands(const Png *g)
+{
+  int nb = g->interlace ? 1 : (int)(g->nfilt / PNG_BAND_BYTES);
+  if (nb > MAX_BANDS) nb = MAX_BANDS;
+  if (imgpack_debug_bands > 0 && !g->interlace) nb = imgpack_debug_bands;
+  if ((u32)nb > g->h) nb = (int)g->h;
+  if (nb > 255) nb = 255;
+  return nb < 1 ? 1 : nb;
+}
+static void png_set_bands(PBand *bands, int nb, const PJob *job, int enc)
+{
+  for (int i = 0; i < nb; i++) {
+    bands[i].job = job; bands[i].enc = enc;
+    bands[i].y0 = (u32)((u64)i * job->g->h / (u32)nb); bands[i].y1 = (u32)((u64)(i + 1) * job->g->h / (u32)nb);
+  }
+}
+
+int imgpack_debug_png_mode = -1;           /* test hook: 0, 1 or 2 makes the packer use that mode whenever it can */
+#ifdef IMGPACK_STATS
+int imgpack_stat_png[8];                  /* how the last PNG was packed: mode (-1: stored), strategy, level, filtered, memory level, window bits, bytes of corrections (-1: zlib's choices do not fit), regular block table */
+#endif
+
+/* Try to repack the PNG at d. Returns 1 and appends a chunk to out, or 0 if it must be stored as it is. */
+static int png_encode_chunk(const u8 *d, size_t n, Buf *out, size_t *used, int level, int threads)
+{
+  Png g; ZParse ps; int ok = 0, regular = 0;
+#ifdef IMGPACK_STATS
+  imgpack_stat_png[0] = -1;
+#endif
+  if (!png_parse(d, n, &g) || g.nfilt > PNG_MAX_FILT) return 0;
+  u8 *zcopy = NULL; const u8 *zs = d + g.idat_first + 8;      /* the compressed stream in one piece */
+  if (g.nidat > 1) {
+    zcopy = (u8 *)malloc(g.zlen);
+    if (!zcopy) return 0;
+    size_t p = g.idat_first, o = 0;
+    while (p < g.idat_end) { const u32 len = be32(d + p); memcpy(zcopy + o, d + p + 8, len); o += len; p += 12 + (size_t)len; }
+    zs = zcopy;
+  }
+  if (!inflate_parse(zs, g.zlen, g.nfilt, &ps)) { free(zcopy); return 0; }
+  const size_t nf = g.nfilt;
+  Buf hb = { 0, 0, 0, 0 }, cor = { 0, 0, 0, 0 }, zt = { 0, 0, 0, 0 }, bta = { 0, 0, 0, 0 }, btx = { 0, 0, 0, 0 };
+  u8 *U = (u8 *)malloc(nf), *etok = NULL; u32 *bcount = NULL; ZBlk *blka = NULL; PBand *bands = NULL;
+  PTok pb; PCtok pc; memset(&pb, 0, sizeof pb); memset(&pc, 0, sizeof pc);
+  int nbands = 0, oka = 0, okb = 0, okc = 0, okp = 0;
+  ZCfg cfg; PJob job;
+  memset(&cfg, 0, sizeof cfg);
+  if (!U) goto done;
+  {                                               /* the pixel bytes; a filter type that does not exist ends it here */
+    PRow r;
+    for (int more = prow_first(&g, &r); more; more = prow_next(&g, &r)) {
+      if (ps.F[r.pos] > 4) goto done;
+      png_row_filter(U + r.pos, ps.F + r.pos, U + r.pos, r.y ? U + r.pos - (r.rb + 1) : NULL, r.rb, g.bpp, 0);
+    }
+  }
+  /* can the stream be written again from its tokens at all? */
+  if (!zblocks_classify(&ps, zs, &hb) || !zstream_build(&zt, ps.F, nf, ps.tok, ps.tlen, ps.b, ps.nb, ps.zhdr, ps.endpad)
+      || zt.n != g.zlen || memcmp(zt.d, zs, g.zlen)) goto done;
+  png_put_table(&btx, ps.b, ps.nb, 0, 0);
+  if (btx.fail) goto done;
+  /* mode A: zlib's choices */
+  if (zcfg_find(&ps, &cfg) != (size_t)-1) {
+    ZRun r; memset(&r, 0, sizeof r);
+    r.c = &cfg; r.F = ps.F; r.n = nf; r.stop = (size_t)-1; r.atok = ps.tok; r.blk = ps.b; r.nblk = ps.nb; r.cor = &cor; r.maxcor = (size_t)-1;
+    if (ps.nstored) {
+      etok = (u8 *)malloc(nf + 8); bcount = (u32 *)malloc(ps.nb * sizeof(u32)); blka = (ZBlk *)malloc(ps.nb * sizeof(ZBlk));
+      r.etok = etok; r.bcount = bcount;
+    }
+    if ((!ps.nstored || (etok && bcount && blka)) && zemu(&r) && !r.over && !r.bad && !cor.fail) {
+      if (ps.nstored) {                           /* the stored blocks took zlib's tokens: check that the stream still comes out */
+        for (size_t i = 0; i < ps.nb; i++) { blka[i] = ps.b[i]; blka[i].ntok = bcount[i]; }
+        zt.n = 0;
+        oka = zstream_build(&zt, ps.F, nf, etok, r.etlen, blka, ps.nb, ps.zhdr, ps.endpad) && zt.n == g.zlen && !memcmp(zt.d, zs, g.zlen);
+        if (oka) png_put_table(&bta, blka, ps.nb, 0, cfg.func == ZF_MINIZ);
+      } else {
+        const u32 bn = (1u << (cfg.mem + 6)) - 1;
+        regular = cfg.func != ZF_MINIZ;
+        for (size_t i = 0; i < ps.nb && regular; i++)
+          regular = ps.b[i].autok == ps.b[i].type && ps.b[i].kind != ZK_RAW && (i + 1 < ps.nb ? ps.b[i].ntok == bn : ps.b[i].ntok <= bn);
+        png_put_table(&bta, ps.b, ps.nb, regular, cfg.func == ZF_MINIZ);
+        oka = 1;
+      }
+      if (bta.fail) oka = 0;
+    }
+  }
+  /* the pixels, for modes A and C */
+  nbands = png_pick_bands(&g);
+  bands = (PBand *)calloc((size_t)nbands, sizeof(PBand));
+  job.g = &g; job.U = U;
+  if (bands) {
+    png_set_bands(bands, nbands, &job, 1);
+    run_tasks(bands, sizeof(PBand), nbands, threads, pband_task);
+    okp = 1;
+    for (int i = 0; i < nbands; i++) if (bands[i].state != BAND_OK) okp = 0;
+  }
+  /* mode C: when zlib's choices do not fit, or fit only with many corrections */
+  if (okp && (!oka || cor.n * 100 > g.zlen || level == IMGPACK_MAX || imgpack_debug_png_mode == 2)) {
+    pc.enc = 1; pc.F = ps.F; pc.n = nf; pc.blk = ps.b; pc.nblk = ps.nb; pc.tok = ps.tok;
+    pc_enc(&pc);
+    okc = pc.state == BAND_OK;
+  }
+  /* mode B: for images that deflate squeezed hard, where its matches may be worth more than the pixel model */
+  if (!okp || level == IMGPACK_MAX || g.zlen * 3 <= nf || g.ctype == 3 || g.depth < 8 || imgpack_debug_png_mode == 1) {
+    pb.g = &g; pb.enc = 1; pb.F = ps.F; pb.U = U; pb.n = nf; pb.blk = ps.b; pb.nblk = ps.nb; pb.tok = ps.tok;
+    pb_enc(&pb);
+    okb = pb.state == BAND_OK;
+  }
+  {
+    size_t px = 1, sa, sb = 4 + btx.n + 4 + pb.z.out.n, sc;
+    for (int i = 0; i < nbands && okp; i++) px += 4 + bands[i].z.out.n;
+    sa = 5 + 4 + cor.n + 4 + bta.n + px; sc = 4 + btx.n + 4 + pc.z.out.n + px;
+    oka = oka && okp;
+    int mode = -1; size_t best = (size_t)-1;
+    if (oka) { mode = 0; best = sa; }
+    if (okc && sc < best) { mode = 2; best = sc; }
+    if (okb && sb < best) { mode = 1; best = sb; }
+    if (imgpack_debug_png_mode == 0 && oka) mode = 0; else if (imgpack_debug_png_mode == 1 && okb) mode = 1; else if (imgpack_debug_png_mode == 2 && okc) mode = 2;
+    const size_t before = out->n, hl = g.idat_first, tl = g.used - g.idat_end;
+    if (mode < 0) goto done;
+    buf_put(out, 2);
+    buf_u32(out, (u32)hl); buf_write(out, d, hl);
+    buf_u32(out, (u32)tl); buf_write(out, d + g.idat_end, tl);
+    buf_u32(out, g.nidat); buf_u32(out, g.idat_even ? g.idat_size : 0xFFFFFFFFu);
+    if (!g.idat_even) for (size_t p = g.idat_first; p < g.idat_end; p += 12 + (size_t)be32(d + p)) buf_u32(out, be32(d + p));
+    buf_put(out, ps.zhdr[0]); buf_put(out, ps.zhdr[1]); buf_put(out, (u8)ps.endpad); buf_put(out, (u8)mode);
+    if (mode == 0) {
+      buf_put(out, cfg.func); buf_put(out, cfg.level); buf_put(out, cfg.filtered); buf_put(out, cfg.mem); buf_put(out, cfg.wbits);
+      buf_u32(out, (u32)cor.n); buf_write(out, cor.d, cor.n);
+      buf_u32(out, (u32)bta.n); buf_write(out, bta.d, bta.n);
+    } else {
+      const Buf *td = mode == 1 ? &pb.z.out : &pc.z.out;
+      buf_u32(out, (u32)btx.n); buf_write(out, btx.d, btx.n);
+      buf_u32(out, (u32)td->n); buf_write(out, td->d, td->n);
+    }
+    if (mode != 1) {
+      buf_put(out, (u8)nbands);
+      for (int i = 0; i < nbands; i++) buf_u32(out, (u32)bands[i].z.out.n);
+      for (int i = 0; i < nbands; i++) buf_write(out, bands[i].z.out.d, bands[i].z.out.n);
+    }
+    ok = !out->fail && out->n - before < g.used;  /* no gain: store the PNG as it is */
+    if (!ok) out->n = before;
+#ifdef IMGPACK_STATS
+    { const int di[8] = { ok ? mode : -1, cfg.func, cfg.level, cfg.filtered, cfg.mem, cfg.wbits, oka ? (int)cor.n : -1, regular }; memcpy(imgpack_stat_png, di, sizeof di); }
+#else
+    (void)regular;
+#endif
+  }
+done:
+  if (bands) for (int i = 0; i < nbands; i++) free(bands[i].z.out.d);
+  free(bands); free(pb.z.out.d); free(pc.z.out.d); free(U); free(etok); free(bcount); free(blka); free(zcopy);
+  free(hb.d); free(cor.d); free(zt.d); free(bta.d); free(btx.d);
+  zparse_free(&ps);
+  if (ok) *used = g.used;
+  return ok;
+}
+
+/* Unpacking: the pixel bands at *qp, decoded into U and filtered into F. */
+static int png_decode_pixels(const u8 **qp, const u8 *end, const Png *g, u8 *U, u8 *F, int threads)
+{
+  const u8 *q = *qp;
+  if (q >= end) return IMGPACK_ERR_DAMAGED;
+  const int nbands = *q++;
+  if (nbands < 1 || (u32)nbands > g->h || (g->interlace && nbands != 1) || (size_t)nbands * 4 > (size_t)(end - q)) return IMGPACK_ERR_DAMAGED;
+  const u8 *lens = q; q += (size_t)nbands * 4;
+  size_t tot = 0;
+  for (int i = 0; i < nbands; i++) { const size_t l = rd_u32(lens + 4 * i); if (l > (size_t)(end - q) - tot) return IMGPACK_ERR_DAMAGED; tot += l; }
+  PBand *bands = (PBand *)calloc((size_t)nbands, sizeof(PBand));
+  if (!bands) return IMGPACK_ERR_MEMORY;
+  PJob job; job.g = g; job.U = U;
+  int rc = IMGPACK_OK;
+  png_set_bands(bands, nbands, &job, 0);
+  for (int i = 0; i < nbands; i++) { bands[i].in = q; bands[i].il = rd_u32(lens + 4 * i); q += bands[i].il; }
+  run_tasks(bands, sizeof(PBand), nbands, threads, pband_task);
+  for (int i = 0; i < nbands; i++) {
+    if (bands[i].state == BAND_NOMEM) rc = IMGPACK_ERR_MEMORY;
+    else if (bands[i].state != BAND_OK && rc == IMGPACK_OK) rc = IMGPACK_ERR_DAMAGED;
+  }
+  free(bands);
+  if (rc == IMGPACK_OK) {                         /* pixel bytes back to filtered bytes */
+    PRow r;
+    for (int more = prow_first(g, &r); more; more = prow_next(g, &r))
+      png_row_filter(F + r.pos, U + r.pos, U + r.pos, r.y ? U + r.pos - (r.rb + 1) : NULL, r.rb, g->bpp, 1);
+    memset(F + g->nfilt, 0, ZPAD);
+  }
+  *qp = q;
+  return rc;
+}
+
+/* Unpacking a PNG chunk. room: how many bytes the file may still grow by. */
+static int png_decode_chunk(const u8 *p, size_t n, size_t *used, Buf *out, int threads, size_t room)
+{
+  static const u8 sig[8] = { 0x89, 'P', 'N', 'G', 13, 10, 26, 10 };
+  const u8 *q = p, *end = p + n;
+  Png g; memset(&g, 0, sizeof g);
+  *used = n;
+  if (n < 8) return IMGPACK_ERR_DAMAGED;
+  const size_t hl = rd_u32(q); q += 4;
+  if (hl < 33 || hl > (size_t)(end - q)) return IMGPACK_ERR_DAMAGED;
+  const u8 *head = q; q += hl;
+  if (memcmp(head, sig, 8) || be32(head + 8) != 13 || memcmp(head + 12, "IHDR", 4) || !png_ihdr(head + 16, &g)) return IMGPACK_ERR_DAMAGED;
+  if ((size_t)(end - q) < 4) return IMGPACK_ERR_DAMAGED;
+  const size_t tl = rd_u32(q); q += 4;
+  if (tl > (size_t)(end - q)) return IMGPACK_ERR_DAMAGED;
+  const u8 *tail = q; q += tl;
+  if ((size_t)(end - q) < 12) return IMGPACK_ERR_DAMAGED;
+  const u32 nidat = rd_u32(q), isz = rd_u32(q + 4); q += 8;
+  const u8 *sizes = NULL;
+  if (!nidat) return IMGPACK_ERR_DAMAGED;
+  if (isz == 0xFFFFFFFFu) { if (nidat > (size_t)(end - q) / 4) return IMGPACK_ERR_DAMAGED; sizes = q; q += (size_t)nidat * 4; }
+  if ((size_t)(end - q) < 4) return IMGPACK_ERR_DAMAGED;
+  const u8 zhdr[2] = { q[0], q[1] }; const int endpad = q[2], mode = q[3]; q += 4;
+  const size_t nf = g.nfilt;
+  if (mode > 2 || nf > PNG_MAX_FILT || hl > room || tl > room - hl || (u64)nidat * 12 > room - hl - tl) return IMGPACK_ERR_DAMAGED;       /* the packer never makes a larger one */
+  const size_t zmax = room - hl - tl - (size_t)nidat * 12;    /* the most the compressed stream can be */
+  if (zmax < 6 || (u64)nf > (u64)zmax * 1032 + 1024) return IMGPACK_ERR_DAMAGED;       /* deflate cannot expand further than that */
+  int rc = IMGPACK_OK, err = 1;
+  u8 *F = (u8 *)malloc(nf + ZPAD), *U = (u8 *)malloc(nf), *tok = (u8 *)malloc(nf + 8);
+  ZBlk *blk = NULL; size_t nblk = 0, tlen = 0;
+  Buf zt = { 0, 0, 0, 0 };
+  if (!F || !U || !tok) { rc = IMGPACK_ERR_MEMORY; goto done; }
+  if (mode == 0) {
+    ZCfg cfg;
+    if ((size_t)(end - q) < 9) { rc = IMGPACK_ERR_DAMAGED; goto done; }
+    cfg.func = q[0]; cfg.level = q[1]; cfg.filtered = q[2]; cfg.mem = q[3]; cfg.wbits = q[4]; q += 5;
+    if (!zcfg_valid(&cfg)) { rc = IMGPACK_ERR_DAMAGED; goto done; }
+    const size_t cl = rd_u32(q); q += 4;
+    if (cl > (size_t)(end - q)) { rc = IMGPACK_ERR_DAMAGED; goto done; }
+    const u8 *cor = q; q += cl;
+    if ((size_t)(end - q) < 4) { rc = IMGPACK_ERR_DAMAGED; goto done; }
+    const size_t bl = rd_u32(q); q += 4;
+    if (bl > (size_t)(end - q)) { rc = IMGPACK_ERR_DAMAGED; goto done; }
+    const u8 *bt = q; q += bl;
+    rc = png_decode_pixels(&q, end, &g, U, F, threads);
+    if (rc != IMGPACK_OK) goto done;
+    ZRun r; memset(&r, 0, sizeof r);
+    r.c = &cfg; r.F = F; r.n = nf; r.stop = (size_t)-1; r.cin = cor; r.cend = cor + cl; r.etok = tok;
+    if (bl && bt[0] == 0) {                       /* the blocks are listed: the emulation may need to know where they end */
+      blk = png_get_table(bt, bl, &nblk, 0, 0, 0, &err);
+      if (!blk) { rc = err ? IMGPACK_ERR_DAMAGED : IMGPACK_ERR_MEMORY; goto done; }
+      r.blk = blk; r.nblk = nblk;
+    }
+    if (!zemu(&r)) { rc = IMGPACK_ERR_MEMORY; goto done; }
+    if (r.bad) { rc = IMGPACK_ERR_DAMAGED; goto done; }
+    tlen = r.etlen;
+    if (!blk) blk = png_get_table(bt, bl, &nblk, 1, r.ntok, (1u << (cfg.mem + 6)) - 1, &err);
+  } else {
+    if ((size_t)(end - q) < 4) { rc = IMGPACK_ERR_DAMAGED; goto done; }
+    const size_t bl = rd_u32(q); q += 4;
+    if (bl > (size_t)(end - q)) { rc = IMGPACK_ERR_DAMAGED; goto done; }
+    const u8 *bt = q; q += bl;
+    if ((size_t)(end - q) < 4) { rc = IMGPACK_ERR_DAMAGED; goto done; }
+    const size_t dl = rd_u32(q); q += 4;
+    if (dl > (size_t)(end - q)) { rc = IMGPACK_ERR_DAMAGED; goto done; }
+    const u8 *td = q; q += dl;
+    blk = png_get_table(bt, bl, &nblk, 0, 0, 0, &err);
+    if (!blk) { rc = err ? IMGPACK_ERR_DAMAGED : IMGPACK_ERR_MEMORY; goto done; }
+    if (mode == 1) {
+      PTok pb; memset(&pb, 0, sizeof pb);
+      pb.g = &g; pb.enc = 0; pb.F = F; pb.U = U; pb.n = nf; pb.blk = blk; pb.nblk = nblk; pb.tok = tok; pb.in = td; pb.il = dl;
+      pb_dec(&pb);
+      if (pb.state != BAND_OK) { rc = pb.state == BAND_NOMEM ? IMGPACK_ERR_MEMORY : IMGPACK_ERR_DAMAGED; goto done; }
+      tlen = pb.tlen;
+    } else {
+      rc = png_decode_pixels(&q, end, &g, U, F, threads);
+      if (rc != IMGPACK_OK) goto done;
+      PCtok pc; memset(&pc, 0, sizeof pc);
+      pc.enc = 0; pc.F = F; pc.n = nf; pc.blk = blk; pc.nblk = nblk; pc.tok = tok; pc.in = td; pc.il = dl;
+      pc_dec(&pc);
+      if (pc.state != BAND_OK) { rc = pc.state == BAND_NOMEM ? IMGPACK_ERR_MEMORY : IMGPACK_ERR_DAMAGED; goto done; }
+      tlen = pc.tlen;
+    }
+  }
+  if (!blk) { rc = err ? IMGPACK_ERR_DAMAGED : IMGPACK_ERR_MEMORY; goto done; }
+  if (!zstream_build(&zt, F, nf, tok, tlen, blk, nblk, zhdr, endpad)) { rc = zt.fail ? IMGPACK_ERR_MEMORY : IMGPACK_ERR_DAMAGED; goto done; }
+  if (zt.n > zmax) { rc = IMGPACK_ERR_DAMAGED; goto done; }
+  {                                               /* the file: head, the IDAT chunks, tail */
+    size_t left = zt.n, at = 0;
+    if (sizes) { u64 s = 0; for (u32 i = 0; i < nidat; i++) s += rd_u32(sizes + 4 * (size_t)i); if (s != zt.n) { rc = IMGPACK_ERR_DAMAGED; goto done; } }
+    else if ((u64)isz * (nidat - 1) > zt.n) { rc = IMGPACK_ERR_DAMAGED; goto done; }
+    buf_write(out, head, hl);
+    for (u32 i = 0; i < nidat; i++) {
+      const size_t len = sizes ? rd_u32(sizes + 4 * (size_t)i) : (i + 1 < nidat ? isz : left);
+      buf_be32(out, (u32)len);
+      const size_t ct = out->n;
+      buf_write(out, (const u8 *)"IDAT", 4); buf_write(out, zt.d + at, len);
+      if (out->fail) break;
+      buf_be32(out, crc32(out->d + ct, 4 + len));
+      at += len; left -= len;
+    }
+    buf_write(out, tail, tl);
+  }
+done:
+  free(F); free(U); free(tok); free(blk); free(zt.d);
+  *used = (size_t)(q - p);
+  return rc;
+}
+
 /* ---------- container ---------- */
 
 /* Try to repack the JPEG at d. Returns 1 and appends a chunk to out, or 0 if it must be stored raw
@@ -1883,20 +3789,22 @@ int imgpack_compress(const uint8_t *d, size_t n, uint8_t **outp, size_t *out_len
   if (threads <= 0) threads = cpu_count();
   Buf out = { 0, 0, 0, 0 };
   put_head(&out, d, n);
-  size_t pos = 0, raw = 0;
-  while (pos + 3 < n) {
-    if (d[pos] == 0xFF && d[pos + 1] == 0xD8 && d[pos + 2] == 0xFF) {
-      Buf jc = { 0, 0, 0, 0 }; size_t used = 0;
-      if (jpeg_encode_chunk(d + pos, n - pos, &jc, &used, level, threads)) {
-        if (pos > raw) put_raw(&out, d + raw, pos - raw);
-        buf_write(&out, jc.d, jc.n); free(jc.d);
-        pos += used; raw = pos;
-        continue;
-      }
-      free(jc.d);
-    }
-    const u8 *nx = (const u8 *)memchr(d + pos + 1, 0xFF, n - pos - 1);
-    pos = nx ? (size_t)(nx - d) : n;
+  static const u8 pngsig[8] = { 0x89, 'P', 'N', 'G', 13, 10, 26, 10 };
+  size_t pos = 0, raw = 0, jp = (size_t)-1, pg = (size_t)-1;      /* jp, pg: the next byte that could start a JPEG or a PNG */
+  for (;;) {
+    if (jp == (size_t)-1 || jp < pos) { const u8 *x = pos < n ? (const u8 *)memchr(d + pos, 0xFF, n - pos) : NULL; jp = x ? (size_t)(x - d) : n; }
+    if (pg == (size_t)-1 || pg < pos) { const u8 *x = pos < n ? (const u8 *)memchr(d + pos, 0x89, n - pos) : NULL; pg = x ? (size_t)(x - d) : n; }
+    pos = jp < pg ? jp : pg;
+    if (pos + 3 >= n) break;
+    Buf c = { 0, 0, 0, 0 }; size_t used = 0; int got = 0;
+    if (pos == jp) { if (d[pos + 1] == 0xD8 && d[pos + 2] == 0xFF) got = jpeg_encode_chunk(d + pos, n - pos, &c, &used, level, threads); }
+    else if (n - pos >= 8 && !memcmp(d + pos, pngsig, 8)) got = png_encode_chunk(d + pos, n - pos, &c, &used, level, threads);
+    if (got) {
+      if (pos > raw) put_raw(&out, d + raw, pos - raw);
+      buf_write(&out, c.d, c.n);
+      pos += used; raw = pos;
+    } else pos++;
+    free(c.d);
   }
   if (n > raw) put_raw(&out, d + raw, n - raw);
   if (verify && !out.fail) {
@@ -1930,6 +3838,10 @@ int imgpack_decompress(const uint8_t *d, size_t n, uint8_t **outp, size_t *out_l
     } else if (type == 1) {
       size_t used = 0;
       rc = jpeg_decode_chunk(d + p, n - p, &used, &out, threads);
+      p += used;
+    } else if (type == 2) {
+      size_t used = 0;
+      rc = png_decode_chunk(d + p, n - p, &used, &out, threads, total - out.n);
       p += used;
     } else rc = IMGPACK_ERR_DAMAGED;
     if (out.fail) rc = IMGPACK_ERR_MEMORY;

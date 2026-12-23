@@ -6,8 +6,8 @@ tests/run_all.sh PHOTO_DIR [SAMPLE_DIR]
 
 `PHOTO_DIR` holds a few baseline JPEG photos; three is plenty. They are only read. `SAMPLE_DIR`
 is optional: a folder of unrelated `.jpg` and `.png` images that adds variety. The script exits
-with 0 only if every check passed. A full run at both levels takes several minutes; the max
-level under the sanitizers is the slow part.
+with 0 only if every check passed. A full run at both levels takes ten to twenty minutes; the
+JPEG max level and the PNG files under the sanitizers are the slow parts.
 
 ## What you need
 
@@ -15,21 +15,24 @@ level under the sanitizers is the slow part.
 - Python 3;
 - `jpegtran`, `cjpeg` and `djpeg` (libjpeg-turbo) and ImageMagick's `magick`, used to build the
   test files; a variant whose tool is missing is skipped;
-- optionally `cjxl` and `djxl` (libjxl) for the size comparison with JPEG XL.
+- optionally `cjxl` and `djxl` (libjxl) for the size comparison with JPEG XL;
+- optionally, for PNGs from more writers: `sips` (macOS), and the Python packages Pillow and
+  OpenCV (`pip install pillow opencv-python`).
 
 ## What it does
 
-`run_all.sh` builds five binaries (release, address + undefined-behaviour sanitizers, thread
-sanitizer, failing-allocation build, no-threads build) and runs two scripts at each level.
+`run_all.sh` builds six binaries (release, address + undefined-behaviour sanitizers, thread
+sanitizer, failing-allocation build, no-threads build, statistics build) and at each level runs
+`stress.py` and `stress2.py` for JPEG, then `stress_png.py` and `stress2.py` again for PNG.
 
-`stress.py` builds a set of test files from the photos and checks each one:
+`stress.py` builds a set of JPEG test files from the photos and checks each one:
 
 | Group | What is in it |
 |---|---|
 | the photos | each photo as given |
 | awkward variants | EXIF and a large vendor segment added, restart markers every MCU row and every 3 MCUs, optimized Huffman tables, a second JPEG appended, 3 MB and 6 MB of data appended, grayscale, 4:2:2, 4:4:0, quality 50 and 100 |
 | higher quality re-encodes | the photo decoded and saved again at quality 90, 95 (4:4:4) and 97 |
-| must fall back to storing | progressive, arithmetic-coded, truncated, one byte flipped in the scan, an empty file, one byte, a bare SOI, a PNG, random data |
+| must fall back to storing | progressive, arithmetic-coded, truncated, one byte flipped in the scan, an empty file, one byte, a bare SOI, a GIF, random data |
 | tiny / odd sizes | crops of 1x1, 7x5, 8x8, 17x13, 33x9 and 250x3 pixels |
 | unrelated images | everything in `SAMPLE_DIR`; PNGs are saved as JPEG at quality 75 and 92 |
 
@@ -40,7 +43,27 @@ bytes, a changed byte in the first 40, extra bytes at the end) and requires the 
 to reject each one cleanly or to produce the right file. It also prints the sizes next to
 JPEG XL.
 
-`stress2.py` reuses those files:
+`stress_png.py` does the same for PNG:
+
+| Group | What is in it |
+|---|---|
+| PNGs written with zlib | written by the script itself with Python's `zlib` module: levels 0 to 9 with the filtered and the default strategy, Huffman-only, RLE and fixed codes, memory levels 1 to 9, windows of 512 bytes to 32 KB, one IDAT chunk or many, extra chunks before and after, incompressible rows (stored blocks), long runs, sizes on either side of zlib's window slide |
+| PNGs from ImageMagick | each photo at several zlib levels, interlaced, 16-bit, grey, 4-bit grey, palette, with alpha |
+| tiny / odd sizes | crops of 1x1, 7x5, 17x13, 33x9, 250x3 and 3x250 pixels, a 1-bit image |
+| PNGs from other writers | `sips` (macOS ImageIO), Pillow at several settings, OpenCV; whichever are installed |
+| PNGs written by a browser | the files in `tests/png_samples`: drawings saved from a Chromium canvas, which compresses with miniz instead of zlib |
+| sample PNGs | the `.png` files in `SAMPLE_DIR`, as they are |
+| PNG with other data | data appended, two PNGs back to back, a JPEG before or after, data in front |
+| broken PNGs | cut off, a flipped byte, damaged compressed data with the checksum repaired, bytes after the stream, a wrong Adler-32, a filter type that does not exist, a bare signature, no IEND: all must be stored unchanged |
+
+For every file: pack, unpack and compare; the sanitizer build as above; and pack again three
+times with each of the PNG modes (A, B, C) forced, through the environment variable
+`IMGPACK_PNG_MODE`, restoring and comparing each. With the statistics build it also checks that
+every PNG the script wrote with zlib is reproduced from zlib's settings alone, with no
+corrections, and likewise the browser's PNGs from the miniz emulation. (If Python's `zlib` module is really zlib-ng, as on some Linux systems, that check
+is reported but not required.) Packed PNGs in each mode are then damaged in the same six ways.
+
+`stress2.py` reuses the files of whichever script ran before it:
 
 - the same packed bytes with 1 thread, 8 threads and the no-threads build, and exact restore
   whichever build unpacks;
@@ -52,5 +75,5 @@ JPEG XL.
 
 ## Quick check
 
-`./check_folder.sh DIR` (in the repository root) needs only a C compiler. It packs every JPEG in
-a folder at both levels, restores it and confirms the result is identical.
+`./check_folder.sh DIR` (in the repository root) needs only a C compiler. It packs every JPEG and
+PNG in a folder at both levels, restores it and confirms the result is identical.

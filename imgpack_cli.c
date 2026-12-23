@@ -2,18 +2,19 @@
  * build: cc -O2 -o imgpack imgpack.c imgpack_cli.c -lpthread
  * use:   imgpack c in.jpg out.imp [-l 1|2] [-t threads] [-n]      (-l 2 = smallest files; -n skips the built-in self-check)
  *        imgpack d in.imp out.jpg [-t threads]           (exit code 1 if the file is damaged)
+ *        The input may be a JPEG or a PNG (or anything else, which is stored unchanged).
  */
 #include "imgpack.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-extern int imgpack_debug_bands;
+extern int imgpack_debug_bands, imgpack_debug_png_mode;
 #ifdef IMGPACK_TEST_ALLOC
 extern long imgpack_test_fail_at;
 #endif
 #ifdef IMGPACK_STATS
-extern const char *imgpack_stat_name[]; extern double imgpack_stat_cost[]; extern unsigned imgpack_stat_cnt[];
+extern const char *imgpack_stat_name[]; extern double imgpack_stat_cost[]; extern unsigned imgpack_stat_cnt[]; extern int imgpack_stat_png[8];
 #endif
 
 static uint8_t *read_file(const char *path, size_t *n)
@@ -38,11 +39,12 @@ static int write_file(const char *path, const uint8_t *d, size_t n)
 int main(int argc, char **argv)
 {
   if (argc < 4 || (strcmp(argv[1], "c") && strcmp(argv[1], "d"))) {
-    fprintf(stderr, "usage: imgpack c in.jpg out.imp [-l 1|2] [-t threads] [-n]\n       imgpack d in.imp out.jpg [-t threads]\n");
+    fprintf(stderr, "usage: imgpack c in.jpg|in.png out.imp [-l 1|2] [-t threads] [-n]\n       imgpack d in.imp out.jpg|out.png [-t threads]\n");
     return 2;
   }
   int threads = 0, verify = 1, stats = 0, level = IMGPACK_FAST;
   if (getenv("IMGPACK_LEVEL")) level = atoi(getenv("IMGPACK_LEVEL"));      /* lets test scripts pick the level */
+  if (getenv("IMGPACK_PNG_MODE")) imgpack_debug_png_mode = atoi(getenv("IMGPACK_PNG_MODE"));      /* and force one of the PNG modes (0 A, 1 B, 2 C) */
   for (int i = 4; i < argc; i++) {
     if (!strcmp(argv[i], "-n")) verify = 0;
     else if (!strcmp(argv[i], "-s")) stats = 1;
@@ -67,11 +69,19 @@ int main(int argc, char **argv)
   if (stats && argv[1][0] == 'c') {
     double tot = 0;
     for (int i = 0; i < 14; i++) tot += imgpack_stat_cost[i];
-    printf("%-16s %10s %10s %8s %7s\n", "part", "bytes", "decisions", "bits/dec", "share");
-    for (int i = 0; i < 14; i++)
+    if (tot > 0) printf("%-16s %10s %10s %8s %7s\n", "part", "bytes", "decisions", "bits/dec", "share");
+    for (int i = 0; i < 14 && tot > 0; i++)
       printf("%-16s %10.0f %10u %8.3f %6.1f%%\n", imgpack_stat_name[i], imgpack_stat_cost[i] / 8, imgpack_stat_cnt[i],
              imgpack_stat_cnt[i] ? imgpack_stat_cost[i] / imgpack_stat_cnt[i] : 0.0, tot > 0 ? 100 * imgpack_stat_cost[i] / tot : 0.0);
-    printf("%-16s %10.0f   (file %zu -> %zu bytes)\n", "total modelled", tot / 8, n, on);
+    if (tot > 0) printf("%-16s %10.0f   (file %zu -> %zu bytes)\n", "total modelled", tot / 8, n, on);
+    const int *q = imgpack_stat_png;                /* the last PNG in the file, if there was one */
+    if (q[0] >= 0) {
+      printf("png: mode %c", "ABC"[q[0]]);
+      if (q[6] < 0) printf(", zlib's choices do not fit this stream");
+      else if (q[1] == 3) printf(", miniz fastest, %d bytes of corrections, block table", q[6]);
+      else printf(", zlib %s%d%s, memory level %d, window %d bits, %d bytes of corrections, %s", q[1] == 1 ? "Huffman only, level " : (q[1] == 2 ? "RLE, level " : "level "), q[2], q[3] ? " filtered" : "", q[4], q[5], q[6], q[7] ? "zlib's own blocks" : "block table");
+      printf("   (file %zu -> %zu bytes)\n", n, on);
+    } else if (tot <= 0) printf("stored unchanged   (file %zu -> %zu bytes)\n", n, on);
   }
 #else
   (void)stats;

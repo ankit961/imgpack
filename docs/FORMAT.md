@@ -6,9 +6,10 @@ All integers are little-endian. `u8`, `u32` are unsigned 8- and 32-bit values.
 file    =  "IMP4"  u32 original_length  u32 crc32  chunk ...
 ```
 
-- `"IMP4"` is the format tag. The digit is the format version; it changes whenever the coded
-  data changes in a way older code could not read. Earlier versions were development formats
-  and were never published.
+- `"IMP4"` is the format tag. The digit is the format version; it changes whenever the coding of
+  an existing chunk type changes. A new chunk type does not change it: a library that does not
+  know the type (the first release had no PNG chunk) reports such a file as damaged. Earlier
+  versions were development formats and were never published.
 - `original_length` is the size of the original file in bytes (below 4 GB).
 - `crc32` is the standard CRC-32 (the zlib one) of the original file.
 - The chunks, unpacked in order and concatenated, are the original file. Unpacking stops when
@@ -19,10 +20,13 @@ file    =  "IMP4"  u32 original_length  u32 crc32  chunk ...
 ```
 chunk   =  u8 0   u32 length   bytes                 raw bytes, copied to the output
         |  u8 1   jpeg                               one repacked JPEG
+        |  u8 2   png                                one repacked PNG
 ```
 
-A raw chunk holds anything that is not a repackable JPEG: a file that is stored unchanged, data
-in front of or after a JPEG, or the gap between two JPEGs in one file.
+A raw chunk holds anything that is not a repackable JPEG or PNG: a file that is stored unchanged,
+data in front of or after an image, or the gap between two images in one file.
+
+## JPEG chunk
 
 ```
 jpeg    =  u32 header_length
@@ -69,8 +73,96 @@ The symbols themselves, their order and their probabilities are defined by the m
 One binary arithmetic-coded stream: the bit decisions of `code_block_max` in coding order,
 followed by four bytes that flush the coder.
 
+## PNG chunk
+
+```
+png     =  u32 head_length   head                   the file up to the first IDAT chunk: signature, IHDR, anything else
+           u32 tail_length   tail                   the file from the end of the last IDAT chunk to the end of IEND
+           u32 idat_count                           number of IDAT chunks, at least 1
+           u32 idat_size                            size of every IDAT chunk but the last; or 0xFFFFFFFF, followed by
+           [ idat_count x u32 size ]                  every chunk's size
+           2 bytes                                  the zlib stream's header
+           u8  end_pad                              the bits that fill the last byte after the final deflate block
+           u8  mode                                 0 (A), 1 (B) or 2 (C)
+           mode 0:  u8 strategy  u8 level  u8 filtered  u8 memory_level  u8 window_bits
+                    u32 length  corrections
+                    u32 length  block_table
+                    pixels
+           mode 1:  u32 length  block_table
+                    u32 length  tokens_and_literals
+           mode 2:  u32 length  block_table
+                    u32 length  tokens
+                    pixels
+pixels  =  u8 band_count                            1 to 255; 1 if the image is interlaced
+           band_count x u32 coded_length
+           coded data of all bands, one after another
+```
+
+The unpacker rebuilds the image data in three steps. It decodes the *filtered bytes* (each
+scanline behind its filter byte, in the order the PNG stores them, `nfilt` bytes in all, known
+from IHDR). It obtains the *tokens*: the deflate stream's sequence of literals and matches.
+It then writes the zlib stream: the 2 header bytes, the deflate blocks as the block table says,
+`end_pad`, and the Adler-32 of the filtered bytes; cuts it into IDAT chunks of the recorded sizes
+(when `idat_size` is given, the last chunk takes what is left), each with its length, the type
+`IDAT` and a freshly computed CRC; and puts `head` in front and `tail` behind.
+
+Band `k` of `n` covers image rows `floor(k * height / n)` up to `floor((k + 1) * height / n)`.
+A band never looks at the row above its first one. An interlaced image is a single band that
+holds its seven passes one after another.
+
+### Coded streams
+
+`pixels` bands, `tokens_and_literals` and `tokens` are streams of the same kind as a fast-level
+JPEG band: `fchunk`s as described above. The unit that a chunk counts, in place of 8x8 blocks,
+is 64 bytes of filtered data in a band (the last unit may be shorter), and 16 tokens or
+stored-block bytes in the two token streams. The symbols and their contexts are defined in
+`imgpack.c` (`px_byte`, `pb_run`, `pc_run`) and described in `ALGORITHM.md`.
+
+### Mode 0 (A): the compressor's settings
+
+`strategy` is 0 (zlib chooses by `level`, 1 to 9), 1 (zlib, Huffman only), 2 (zlib, RLE) or 3
+(not zlib but miniz at its fastest setting; then `level` is 1 if the blocks marked in the block
+table start a new piece of input, 2 if none does). `filtered` is 1 for zlib's `Z_FILTERED`;
+`memory_level` is 1 to 9 and `window_bits` 9 to 15. The unpacker runs that compressor's match
+finder with these settings over the filtered bytes to get the tokens.
+
+`corrections` lists the tokens that differ from what that compressor would have produced:
+
+```
+correction  =  count                                tokens since the previous correction (since the start, for the first)
+               token
+token       =  u8 0                                 a literal
+            |  u8 length - 2  u16 distance - 1      a match; 255 stands for lengths 257 and 258, told apart by
+                                                    the top bit of the 16-bit field (set for 258)
+```
+
+A `count` is written 7 bits per byte, lowest bits first, with the top bit of a byte meaning that
+more follow. After a correction the unpacker carries on from the corrected token.
+
+### Block table
+
+```
+block_table =  u8 1   count nblocks                 mode 0 only: zlib's own blocks
+            |  u8 0   count nblocks   nblocks x block
+block       =  count tokens                         tokens in the block; for a stored block: in mode 0 the tokens the
+                                                    emulation produces for its bytes, in modes 1 and 2 its bytes
+               u8 kind                              0 stored, 1 fixed codes, 2 dynamic with zlib's code lengths,
+                                                    3 dynamic with the header given; +64: miniz began a new piece of
+                                                    input with this block (mode 0, strategy 3); +128: a byte follows
+               [ u8 pad ]                             with the padding bits in front of a stored block's length
+               [ count bits   header ]              kind 3: the block's code-length header, bit for bit
+```
+
+In the first form every block but the last holds `2^(memory_level + 6) - 1` tokens and the last
+holds the rest, and each block is written with fixed or dynamic codes as zlib would choose
+(dynamic unless the fixed codes are no larger). `kind` 2 builds the code lengths exactly as
+zlib's `trees.c` does; `kind` 3 covers compressors that build them differently. In modes 1 and 2
+the bytes of a stored block are not tokens of the stream; mode 1 codes them as literals and mode
+2 takes them from the pixels.
+
 ## Limits
 
 - The original file must be smaller than 4 GB.
-- An image of more than 2^22 blocks (about 170 megapixels at 4:2:0) is not repacked; it is
-  stored in a raw chunk.
+- A JPEG of more than 2^22 blocks (about 170 megapixels at 4:2:0) is not repacked; it is
+  stored in a raw chunk. So is a PNG with more than 2^29 filtered bytes (about 170 megapixels
+  of 8-bit RGB).
