@@ -256,6 +256,7 @@ per level):
 | `tests/` | the stress tests |
 | `docs/` | algorithm and file format |
 | `explainer/` | interactive walk-through |
+| `LICENSE` | the MIT license |
 
 ## Credits
 
@@ -267,3 +268,7 @@ The ideas are established ones, combined:
 - rANS (Duda), with word-wise renormalization and interleaved states as in Giesen's ryg_rans.
 
 Comparisons use libjxl 0.11.1 (`cjxl --lossless_jpeg=1 -e 7`).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
