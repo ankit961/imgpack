@@ -10,6 +10,9 @@ file    =  "IMP4"  u32 original_length  u32 crc32  chunk ...
   an existing chunk type changes. A new chunk type does not change it: a library that does not
   know the type (the first release had no PNG chunk) reports such a file as damaged. Earlier
   versions were development formats and were never published.
+- The PNG coding has been replaced once, and the new one took a new chunk type (3) instead of a
+  new tag. Chunk type 2, the first PNG coding, is still unpacked but no longer written, so files
+  packed by that release remain readable and JPEG files are unaffected.
 - `original_length` is the size of the original file in bytes (below 4 GB).
 - `crc32` is the standard CRC-32 (the zlib one) of the original file.
 - The chunks, unpacked in order and concatenated, are the original file. Unpacking stops when
@@ -20,7 +23,8 @@ file    =  "IMP4"  u32 original_length  u32 crc32  chunk ...
 ```
 chunk   =  u8 0   u32 length   bytes                 raw bytes, copied to the output
         |  u8 1   jpeg                               one repacked JPEG
-        |  u8 2   png                                one repacked PNG
+        |  u8 3   png                                one repacked PNG
+        |  u8 2   png, first coding                  read only: see "PNG chunk of type 2"
 ```
 
 A raw chunk holds anything that is not a repackable JPEG or PNG: a file that is stored unchanged,
@@ -93,9 +97,12 @@ png     =  u32 head_length   head                   the file up to the first IDA
            mode 2:  u32 length  block_table
                     u32 length  tokens
                     pixels
-pixels  =  u8 band_count                            1 to 255; 1 if the image is interlaced
-           band_count x u32 coded_length
-           coded data of all bands, one after another
+pixels  =  [ u32 length  filter_bytes ]              only for an interlaced image of 8 bits a sample or more
+           u8 band_count                            1 to 255
+           band_count x u32 length                  bytes of each band, its kind byte included
+           the bands, one after another
+band    =  u8 kind                                  0 plain, 1 drawing, 2 bit by bit
+           coded rows
 ```
 
 The unpacker rebuilds the image data in three steps. It decodes the *filtered bytes* (each
@@ -107,16 +114,37 @@ It then writes the zlib stream: the 2 header bytes, the deflate blocks as the bl
 `IDAT` and a freshly computed CRC; and puts `head` in front and `tail` behind.
 
 Band `k` of `n` covers image rows `floor(k * height / n)` up to `floor((k + 1) * height / n)`.
-A band never looks at the row above its first one. An interlaced image is a single band that
-holds its seven passes one after another.
+A band never looks at the row above its first one.
+
+An interlaced image of 8 bits a sample or more is coded as if it were not interlaced: its bands
+hold the image's ordinary rows, each behind a zero byte where a filter byte would be. The
+unpacker distributes the pixels over the seven passes afterwards. The real filter bytes, one for
+every row of every pass in the order of the file, come first as `filter_bytes`: a stream of
+`fchunk`s whose unit is 64 filter bytes, each byte a symbol in the context of the filter byte
+before it in the same pass. An interlaced image with fewer than 8 bits per sample is a single
+band that holds its seven passes one after another, each row behind its own filter byte.
 
 ### Coded streams
 
-`pixels` bands, `tokens_and_literals` and `tokens` are streams of the same kind as a fast-level
-JPEG band: `fchunk`s as described above. The unit that a chunk counts, in place of 8x8 blocks,
-is 64 bytes of filtered data in a band (the last unit may be shorter), and 16 tokens or
-stored-block bytes in the two token streams. The symbols and their contexts are defined in
-`imgpack.c` (`px_byte`, `pb_run`, `pc_run`) and described in `ALGORITHM.md`.
+Plain and drawing bands, `tokens_and_literals` and `tokens` are streams of the same kind as a
+fast-level JPEG band: `fchunk`s as described above. The unit that a chunk counts, in place of
+8x8 blocks, is:
+
+- in a plain band, 64 bytes of filtered data, filter bytes included (the last unit may be shorter);
+- in a drawing band, 8 steps, where a step is a row's filter byte or one token;
+- in the two token streams, 16 tokens or stored-block bytes.
+
+A band of kind 2 is one binary arithmetic-coded stream, like a max-level JPEG band: the bit
+decisions of `prow_max` and `px_byte_max` in coding order, followed by four bytes that flush the
+coder.
+
+The packer chooses the kind of each band by itself: at the fast level 0 or 1; at the max level
+2, or 0 or 1 where that came out smaller (a drawing, a very small band). The unpacker follows
+the kind byte and does not need to know the level. The symbols and their contexts are defined in `imgpack.c` (`px_byte`,
+`prow_flat`, `px_byte_max`, `pb_run`, `pc_run`) and described in `ALGORITHM.md`.
+
+A drawing band's rows may copy pixels from any earlier row of the same band (of the same pass,
+where an interlaced image is coded pass by pass), never from another band.
 
 ### Mode 0 (A): the compressor's settings
 
@@ -159,6 +187,20 @@ holds the rest, and each block is written with fixed or dynamic codes as zlib wo
 zlib's `trees.c` does; `kind` 3 covers compressors that build them differently. In modes 1 and 2
 the bytes of a stored block are not tokens of the stream; mode 1 codes them as literals and mode
 2 takes them from the pixels.
+
+## PNG chunk of type 2
+
+The layout is the same as above with two differences, both in the pixels:
+
+- a band has no kind byte and is always plain, and an interlaced image is always a single band
+  holding its seven passes one after another, with no separate filter bytes;
+- the pixel model is the first one: it has no linear prediction. The first of the two size-class
+  tables is chosen by the byte's place in the pixel, the energy in 24 steps and the class of the
+  byte before; the third sign context is the sign of the miss above. In `imgpack.c` the two
+  models share `px_byte`, which takes the older path when the chunk type is 2.
+
+Mode B's literals use the same older model. Everything else (the block table, the corrections,
+the token streams) is unchanged between the two types.
 
 ## Limits
 

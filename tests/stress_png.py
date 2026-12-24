@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """Stress test for imgpack's PNG support: PNGs from several writers and with every zlib setting,
-exact restore, each of the three PNG modes forced in turn, a sanitizer build, broken PNGs and
-damaged packed files.
+photographs and drawings, exact restore, each of the three PNG modes and each way of coding a
+band forced in turn, a sanitizer build, broken PNGs, damaged packed files, and files packed by
+the first release with PNG support (tests/old_format), which must still unpack.
 
 usage: stress_png.py PHOTO_DIR WORK_DIR RELEASE_EXE SANITIZER_EXE STATS_EXE [SAMPLE_DIR]
 
 PHOTO_DIR   folder with a few JPEG photos (the same one stress.py uses); they are turned into PNGs
 WORK_DIR    scratch folder; created if missing, may be reused
-STATS_EXE   a build with -DIMGPACK_STATS, used to see which mode a file was packed in
+STATS_EXE   a build with -DIMGPACK_STATS, used to see which mode a file was packed in and how its bands were coded
 SAMPLE_DIR  optional folder of unrelated images; its .png files are used as they are
 
 Needs ImageMagick's `magick` for most variants. PNGs with known zlib settings are written by this
 script with Python's zlib module. `sips` (macOS), Pillow and OpenCV are used when present, for PNGs
 from other writers; cjxl (libjxl) is optional and only used for a size comparison. The PNGs in
 tests/png_samples were written by a Chromium browser's canvas, which compresses with miniz.
-The level comes from the environment variable IMGPACK_LEVEL (1 fast, 2 max).
+The level comes from the environment variable IMGPACK_LEVEL (1 fast, 2 max). IMGPACK_DAMAGE=N makes
+the damaged-file test N times as long (470 files by default).
 Exit code 0 only if every check passed."""
 import subprocess, hashlib, os, sys, struct, time, random, glob, zlib, re
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +24,9 @@ from concurrent.futures import ThreadPoolExecutor
 if len(sys.argv) < 6: sys.exit(__doc__)
 SRC, W, EXE, SAN, STA = sys.argv[1:6]
 SAMP = sys.argv[6] if len(sys.argv) > 6 else None
+HERE = os.path.dirname(os.path.abspath(__file__))
+MAXLV = os.environ.get('IMGPACK_LEVEL') == '2'
+DMG = max(1, int(os.environ.get('IMGPACK_DAMAGE', '1')))
 os.makedirs(W, exist_ok=True)
 rd = lambda p: open(p, 'rb').read()
 sha = lambda b: hashlib.sha256(b).hexdigest()
@@ -104,6 +109,43 @@ corpus += [(G1, 'photo, all five filters, level 7', zpng(160, 120, 2, 8, fb, 7))
            (G1, 'just under two windows', zpng(250, 260, 0, 8, fg[:260 * 251], 6)),          # 65260 bytes: zlib's window slides near the end
            (G1, 'just over two windows', zpng(250, 262, 0, 8, fg[:262 * 251], 9))]
 
+# ---- drawings: flat colour, a tile stamped several times, a few specks; the packer codes such bands as drawings ----
+def drawing(w, h, bpp, seed, ncol=7, specks=60):
+    r = random.Random(seed)
+    cols = [bytes(r.randrange(256) for _ in range(bpp)) for _ in range(ncol)]
+    img = [[0] * w for _ in range(h)]
+    for _ in range(40):
+        x0, y0 = r.randrange(w), r.randrange(h); x1, y1 = min(w, x0 + r.randrange(4, w // 2)), min(h, y0 + r.randrange(3, h // 3)); c = r.randrange(ncol)
+        for y in range(y0, y1): img[y][x0:x1] = [c] * (x1 - x0)
+    tile = [[(x // 3 + y // 2) % 3 + ncol - 3 for x in range(24)] for y in range(16)]
+    for _ in range(12):
+        x0, y0 = r.randrange(w - 24), r.randrange(h - 16)
+        for y in range(16): img[y0 + y][x0:x0 + 24] = tile[y]
+    if bpp == 0: return img                                           # the colour numbers themselves, for a palette image
+    out = bytearray(b''.join(cols[c] for row in img for c in row))
+    for _ in range(w * h // specks): o = r.randrange(len(out)); out[o] = (out[o] + r.randrange(1, 9)) & 255
+    return bytes(out)
+G7 = 'drawings'
+dw, dh = 320, 200
+idx = drawing(dw, dh, 0, 5, 16)
+plte = chunk(b'PLTE', bytes(rnd.randrange(256) for _ in range(48)))
+bits1 = b''.join(bytes(sum((1 if row[x + k] & 1 else 0) << (7 - k) for k in range(8)) for x in range(0, dw, 8)) for row in idx)
+half = drawing(480, 180, 3, 9) + rgb[:480 * 180 * 3]                 # a drawing above, a photograph below
+corpus += [(G7, 'RGB', zpng(dw, dh, 2, 8, filt_rows(drawing(dw, dh, 3, 1), dw, dh, 3, [0]), 6)),
+           (G7, 'RGB, sub and up filters, level 9', zpng(dw, dh, 2, 8, filt_rows(drawing(dw, dh, 3, 2), dw, dh, 3, [1, 2]), 9)),
+           (G7, 'RGB, no specks', zpng(dw, dh, 2, 8, filt_rows(drawing(dw, dh, 3, 3, specks=10 ** 9), dw, dh, 3, [0]), 6)),
+           (G7, 'RGBA', zpng(dw, dh, 6, 8, filt_rows(drawing(dw, dh, 4, 4), dw, dh, 4, [0, 4]), 6)),
+           (G7, 'grey', zpng(dw, dh, 0, 8, filt_rows(drawing(dw, dh, 1, 6), dw, dh, 1, [0]), 6)),
+           (G7, 'grey, 16 bits', zpng(dw, dh, 0, 16, filt_rows(drawing(dw, dh, 2, 7), dw, dh, 2, [0, 1]), 6)),
+           (G7, 'RGB, 16 bits', zpng(dw, dh, 2, 16, filt_rows(drawing(dw, dh, 6, 8), dw, dh, 6, [0]), 6)),
+           (G7, 'palette', zpng(dw, dh, 3, 8, filt_rows(bytes(c for row in idx for c in row), dw, dh, 1, [0]), 9, 'default', before=plte)),
+           (G7, 'black and white, 1 bit', zpng(dw, dh, 0, 1, filt_rows(bits1, dw // 8, dh, 1, [0]), 9, 'default')),
+           (G7, 'a drawing above a photo', zpng(480, 360, 2, 8, filt_rows(half, 480, 360, 3, [1]), 6)),
+           (G7, 'one flat colour, 2000 x 40', zpng(2000, 40, 2, 8, filt_rows(bytes([200, 30, 90]) * 80000, 2000, 40, 3, [0]), 6))]
+dm = sh(['magick', '-size', '400x300', 'xc:white', '-fill', '#3060c0', '-draw', 'rectangle 20,20 220,140', '-fill', '#d04020', '-draw', 'circle 300,200 300,260',
+         '-stroke', 'black', '-draw', 'line 0,0 399,299', '-interlace', 'PNG', 'png:-'])
+if dm.returncode == 0 and dm.stdout: corpus.append((G7, 'drawn by ImageMagick, interlaced', dm.stdout))
+
 # ---- PNGs from other writers ----
 def magick_variants(k):
     j = photos[k]; n = k + 1; out = []; G = 'PNGs from ImageMagick'
@@ -149,7 +191,7 @@ with ThreadPoolExecutor(8) as ex:
         corpus += [c for c in lst if c[2]]
 corpus += other_writers()
 GB = 'PNGs written by a browser'                        # Chromium's canvas.toBlob, which compresses with miniz: kept in the repository
-for p in sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'png_samples', '*.png'))):
+for p in sorted(glob.glob(os.path.join(HERE, 'png_samples', '*.png'))):
     corpus.append((GB, os.path.basename(p), rd(p)))
 if SAMP:
     for p in sorted(glob.glob(os.path.join(SAMP, '*'))):
@@ -181,7 +223,7 @@ corpus += [(G6, 'cut off at 60%', base[:int(len(base) * .6)]),
            (G6, 'signature and header only', good[:33]),
            (G6, 'width zero', b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 0, 5, 8, 2, 0, 0, 0)) + good[33:]),
            (G6, 'no IEND', good[:-12])]
-REPACK = (G1, 'PNGs from ImageMagick', 'PNGs from other writers', 'sample PNGs', GB, G5)    # groups whose files must come out smaller
+REPACK = (G1, G7, 'PNGs from ImageMagick', 'PNGs from other writers', 'sample PNGs', GB, G5)    # groups whose files must come out smaller
 
 def one(job):
     i, (g, nm, b) = job
@@ -197,22 +239,28 @@ def one(job):
     res['san'] = 'clean' if s.returncode == 0 and not s.stderr.strip() else f'rc={s.returncode} ' + s.stderr.decode(errors='replace')[:300]
     res['same'] = s.returncode == 0 and rd(w + '.san.imp') == rd(w + '.imp')
     st = sh([STA, 'c', w + '.in', w + '.st.imp', '-n', '-s']).stdout.decode(errors='replace')
-    mm = re.search(r'png: mode (\w)', st); cc = re.search(r'(\d+) bytes of corrections', st)
+    mm = re.search(r'png: mode (\w)', st); cc = re.search(r'(\d+) bytes of corrections', st); bb = re.search(r'bands: (\d+) plain, (\d+) drawing, (\d+) bit by bit', st)
     res['mode'] = mm.group(1) if mm else '-'; res['cor'] = int(cc.group(1)) if cc else None
+    res['bands'] = tuple(int(x) for x in bb.groups()) if bb else (0, 0, 0)
     res['forced'] = []                                       # each of the three modes in turn, wherever the packer can use it
     for m in '012':
         env = dict(os.environ, IMGPACK_PNG_MODE=m); o = f'{w}.m{m}'
         a = sh([EXE, 'c', w + '.in', o, '-n'], env=env); e = sh([EXE, 'd', o, o + '.out']) if a.returncode == 0 else None
         res['forced'].append(bool(e and e.returncode == 0 and sha(rd(o + '.out')) == sha(b)))
+    res['kinds'] = []                                        # every band plain, every band as a drawing, and drawings under mode C
+    for tag, ev in (('f0', {'IMGPACK_PNG_FLAT': '0'}), ('f1', {'IMGPACK_PNG_FLAT': '1'}), ('f1m2', {'IMGPACK_PNG_FLAT': '1', 'IMGPACK_PNG_MODE': '2'})):
+        env = dict(os.environ, **ev); o = f'{w}.{tag}'
+        a = sh([EXE, 'c', w + '.in', o, '-n'], env=env); e = sh([EXE, 'd', o, o + '.out']) if a.returncode == 0 else None
+        res['kinds'].append(bool(e and e.returncode == 0 and sha(rd(o + '.out')) == sha(b)))
     res['jxl'] = None
-    if g in REPACK[:5]:
+    if g in REPACK[:6]:
         open(w + '.png', 'wb').write(b)
         if sh(['cjxl', '--quiet', '-d', '0', '-e', '7', '--num_threads=1', w + '.png', w + '.jxl']).returncode == 0: res['jxl'] = os.path.getsize(w + '.jxl')
     return res
 with ThreadPoolExecutor(8) as ex: R = list(ex.map(one, enumerate(corpus)))
 
 print(f'{len(R)} PNG test files, built and checked in {time.perf_counter() - t0:.0f}s   (Python zlib {zlib.ZLIB_RUNTIME_VERSION})\n')
-print(f"{'group':32s} {'files':>5s} {'exact':>6s} {'ASan/UBSan':>10s} {'same out':>8s} {'modes ok':>9s} {'A/B/C/stored':>13s} {'PNG KB':>9s} {'packed KB':>9s} {'vs PNG':>7s} {'vs JXL*':>8s}")
+print(f"{'group':32s} {'files':>5s} {'exact':>6s} {'ASan/UBSan':>10s} {'same out':>8s} {'modes ok':>9s} {'kinds ok':>9s} {'A/B/C/stored':>13s} {'PNG KB':>9s} {'packed KB':>9s} {'vs PNG':>7s} {'vs JXL*':>8s}")
 order = []
 for r in R:
     if r['g'] not in order: order.append(r['g'])
@@ -222,9 +270,9 @@ for g in order:
     cmpj = f"{100 * (sum(r['packed'] for r in both) / sum(r['jxl'] for r in both) - 1):+7.1f}%" if both else '      --'
     md = '/'.join(str(sum(r['mode'] == m for r in rs)) for m in 'ABC-')
     print(f"{g:32s} {len(rs):5d} {sum(r['exact'] for r in rs):6d} {sum(r['san'] == 'clean' for r in rs):10d} {sum(r['same'] for r in rs):8d} "
-          f"{sum(all(r['forced']) for r in rs):9d} {md:>13s} {tj / 1000:9.1f} {tl / 1000:9.1f} {100 * (tl / max(tj, 1) - 1):+6.1f}% {cmpj}")
+          f"{sum(all(r['forced']) for r in rs):9d} {sum(all(r['kinds']) for r in rs):9d} {md:>13s} {tj / 1000:9.1f} {tl / 1000:9.1f} {100 * (tl / max(tj, 1) - 1):+6.1f}% {cmpj}")
 print("* JPEG XL keeps the pixels, not the PNG file: it cannot give the same file back")
-bad = [r for r in R if not r['exact'] or r['san'] != 'clean' or not r['same'] or not all(r['forced'])]
+bad = [r for r in R if not r['exact'] or r['san'] != 'clean' or not r['same'] or not all(r['forced']) or not all(r['kinds'])]
 stored = [r for r in R if r['g'] in REPACK and r['packed'] and r['packed'] >= r['n'] and r['n'] > 2000 and 'noise' not in r['nm']]
 z = [r for r in R if r['g'] == G1 and r['n'] > 2000 and 'noise' not in r['nm']]
 zx = [r for r in z if r['cor'] == 0]
@@ -232,24 +280,42 @@ bz = [r for r in R if r['g'] == GB and r['n'] > 2000]
 bx = [r for r in bz if r['cor'] == 0 and r['mode'] == 'A']
 print(f"\nPNGs written with zlib whose compression is reproduced from the settings alone, no corrections: {len(zx)} of {len(z)}" + ('' if REAL_ZLIB else '   (this Python uses zlib-ng, so not expected)'))
 print(f"PNGs written by a browser (miniz) reproduced the same way, no corrections: {len(bx)} of {len(bz)}")
+dr = [r for r in R if r['g'] == G7 and r['n'] > 2000 and r['mode'] in 'AC']
+dx = [r for r in dr if r['bands'][1] + (r['bands'][2] if MAXLV else 0) > 0]
+nbit = sum(1 for r in R if r['bands'][2])
+okbit = nbit > 0 if MAXLV else nbit == 0
+print(f"drawings with bands coded as drawings{' (or bit by bit)' if MAXLV else ''}: {len(dx)} of {len(dr)}")
+print(f"files with bands coded bit by bit: {nbit}   ({'expected at the max level' if MAXLV else 'none expected at the fast level'})")
 print(f"files that should pack but were stored unchanged: {len(stored)}")
 for r in stored[:8]: print('  ', r['g'], '|', r['nm'], r['n'], '->', r['packed'])
 print(f"problems: {len(bad)}")
-for r in bad[:12]: print('  ', r['g'], '|', r['nm'], '| exact', r['exact'], '| san', r['san'][:200], '| same', r['same'], '| modes', r['forced'])
+for r in bad[:12]: print('  ', r['g'], '|', r['nm'], '| exact', r['exact'], '| san', r['san'][:200], '| same', r['same'], '| modes', r['forced'], '| kinds', r['kinds'])
+
+# ---- files packed by the first release with PNG support: a different chunk type, which must still unpack ----
+OLD = sorted(glob.glob(os.path.join(HERE, 'old_format', '*.imp')))
+def old_png(f): return rd(os.path.join(os.path.dirname(f), os.path.basename(f).split('.')[0] + '.png'))
+def oldfix(f):
+    png = old_png(f); o = f'{W}/old_{os.path.basename(f)}.out'
+    a = sh([EXE, 'd', f, o]); s2 = sh([SAN, 'd', f, o + '.san'], t=900)
+    return a.returncode == 0 and rd(o) == png and s2.returncode == 0 and not s2.stderr.strip() and rd(o + '.san') == png
+with ThreadPoolExecutor(8) as ex: O = list(ex.map(oldfix, OLD))
+print(f"\nfiles packed by the first release with PNG support unpack exactly, sanitizers clean: {sum(O)} of {len(O)}")
 
 # ---- damaged packed files: the unpacker must reject them cleanly, never crash, hang or return a wrong file ----
 def find(pred):
     return next((k for k, c in enumerate(corpus) if pred(k, c) and R[k]['packed'] and R[k]['packed'] < R[k]['n']), None)
-targets = [(find(lambda k, c: R[k]['mode'] == 'A' and R[k]['n'] < 400_000), '', 70), (find(lambda k, c: R[k]['n'] < 400_000 and R[k]['n'] > 20_000), '.m1', 50),
+targets = [(find(lambda k, c: R[k]['mode'] == 'A' and R[k]['n'] < 400_000 and c[0] == G1), '', 70), (find(lambda k, c: R[k]['n'] < 400_000 and R[k]['n'] > 20_000), '.m1', 50),
            (find(lambda k, c: R[k]['n'] < 400_000 and R[k]['n'] > 20_000), '.m2', 50), (find(lambda k, c: c[0] == 'tiny / odd sizes'), '', 40),
-           (find(lambda k, c: 'noise' in c[1]), '.m0', 30)]
+           (find(lambda k, c: 'noise' in c[1]), '.m0', 30),
+           (find(lambda k, c: c[0] == G7 and c[1] == 'RGB'), '.f1', 60), (find(lambda k, c: c[0] == G7 and c[1] == 'RGBA'), '.f1m2', 40),
+           (find(lambda k, c: c[0] == G7 and c[1] == 'a drawing above a photo'), '', 40)]
 jobs = []
 for idx, suffix, cnt in targets:
     if idx is None: continue
     f = f'{W}/{idx:03d}' + (suffix or '.imp')
     if not os.path.exists(f): continue
     goodp, orig = rd(f), corpus[idx][2]
-    for k in range(cnt):
+    for k in range(cnt * DMG):
         b = bytearray(goodp); kind = k % 6
         if kind == 0: b[rnd.randrange(len(b))] ^= 1 << rnd.randrange(8)
         elif kind == 1: b[rnd.randrange(len(b))] = rnd.getrandbits(8)
@@ -259,9 +325,18 @@ for idx, suffix, cnt in targets:
         elif kind == 4: b[rnd.randrange(min(len(b), 120))] = rnd.getrandbits(8)
         else: b = b + os.urandom(rnd.randrange(1, 64))
         jobs.append((len(jobs), bytes(b), orig))
+for f, cnt in [(f, 30) for f in OLD if os.path.basename(f) in ('rgb.c.imp', 'interlaced.b.imp', 'drawing.bands5.imp')]:      # and old-format files
+    goodp, orig = rd(f), old_png(f)
+    for k in range(cnt * DMG):
+        b = bytearray(goodp)
+        if k % 3 == 0: b[rnd.randrange(len(b))] ^= 1 << rnd.randrange(8)
+        elif k % 3 == 1: b = b[:rnd.randrange(len(b))]
+        else:
+            o = rnd.randrange(max(1, len(b) - 16)); b[o:o + 16] = os.urandom(16)
+        jobs.append((len(jobs), bytes(b), orig))
 def dmg(job):
     i, b, orig = job
-    f = f'{W}/dmg_{i:03d}.imp'; o = f'{W}/dmg_{i:03d}.out'; open(f, 'wb').write(b)
+    f = f'{W}/dmg_{i:05d}.imp'; o = f'{W}/dmg_{i:05d}.out'; open(f, 'wb').write(b)
     if os.path.exists(o): os.remove(o)
     try: r = sh([SAN, 'd', f, o], t=900)
     except subprocess.TimeoutExpired: return 'HANG'
@@ -272,6 +347,7 @@ def dmg(job):
 with ThreadPoolExecutor(8) as ex: D = list(ex.map(dmg, jobs))
 print(f'\ndamaged-file test ({len(D)} corrupted packed files, sanitizer build):')
 for k in sorted(set(D)): print(f'  {D.count(k):4d}  {k}')
-failed = bool(bad or stored or (REAL_ZLIB and len(zx) != len(z)) or len(bx) != len(bz) or any(d not in ('accepted, output identical', 'rejected cleanly') for d in D))
+failed = bool(bad or stored or (REAL_ZLIB and len(zx) != len(z)) or len(bx) != len(bz) or len(dx) != len(dr) or not okbit or not OLD or not all(O)
+              or any(d not in ('accepted, output identical', 'rejected cleanly') for d in D))
 print('\nRESULT:', 'FAILED' if failed else 'all checks passed')
 sys.exit(1 if failed else 0)

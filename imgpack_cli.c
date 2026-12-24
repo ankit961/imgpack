@@ -9,12 +9,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern int imgpack_debug_bands, imgpack_debug_png_mode;
+extern int imgpack_debug_bands, imgpack_debug_png_mode, imgpack_debug_png_flat;
 #ifdef IMGPACK_TEST_ALLOC
 extern long imgpack_test_fail_at;
 #endif
 #ifdef IMGPACK_STATS
-extern const char *imgpack_stat_name[]; extern double imgpack_stat_cost[]; extern unsigned imgpack_stat_cnt[]; extern int imgpack_stat_png[8];
+extern const char *imgpack_stat_name[]; extern double imgpack_stat_cost[]; extern unsigned imgpack_stat_cnt[]; extern int imgpack_stat_png[8], imgpack_stat_pngb[3]; extern double imgpack_stat_px[8]; extern unsigned imgpack_stat_pxn[8];
 #endif
 
 static uint8_t *read_file(const char *path, size_t *n)
@@ -45,6 +45,7 @@ int main(int argc, char **argv)
   int threads = 0, verify = 1, stats = 0, level = IMGPACK_FAST;
   if (getenv("IMGPACK_LEVEL")) level = atoi(getenv("IMGPACK_LEVEL"));      /* lets test scripts pick the level */
   if (getenv("IMGPACK_PNG_MODE")) imgpack_debug_png_mode = atoi(getenv("IMGPACK_PNG_MODE"));      /* and force one of the PNG modes (0 A, 1 B, 2 C) */
+  if (getenv("IMGPACK_PNG_FLAT")) imgpack_debug_png_flat = atoi(getenv("IMGPACK_PNG_FLAT"));      /* and code every band of a PNG plainly (0) or as a drawing (1) */
   for (int i = 4; i < argc; i++) {
     if (!strcmp(argv[i], "-n")) verify = 0;
     else if (!strcmp(argv[i], "-s")) stats = 1;
@@ -80,7 +81,15 @@ int main(int argc, char **argv)
       if (q[6] < 0) printf(", zlib's choices do not fit this stream");
       else if (q[1] == 3) printf(", miniz fastest, %d bytes of corrections, block table", q[6]);
       else printf(", zlib %s%d%s, memory level %d, window %d bits, %d bytes of corrections, %s", q[1] == 1 ? "Huffman only, level " : (q[1] == 2 ? "RLE, level " : "level "), q[2], q[3] ? " filtered" : "", q[4], q[5], q[6], q[7] ? "zlib's own blocks" : "block table");
+      if (q[0] != 1) printf("; bands: %d plain, %d drawing, %d bit by bit", imgpack_stat_pngb[0], imgpack_stat_pngb[1], imgpack_stat_pngb[2]);
       printf("   (file %zu -> %zu bytes)\n", n, on);
+      double t = 0;                                 /* where the bits of the bands coded bit by bit went */
+      for (int k = 0; k < 6; k++) t += imgpack_stat_px[k];
+      if (t > 0) {
+        static const char *nm[6] = { "zero or not", "sign", "bit length", "low bits", "palette bits", "filter bytes" };
+        for (int k = 0; k < 6; k++)
+          if (imgpack_stat_pxn[k]) printf("  %-13s %10.0f bytes %5.1f%% %10u decisions %6.3f bits each\n", nm[k], imgpack_stat_px[k] / 8, 100 * imgpack_stat_px[k] / t, imgpack_stat_pxn[k], imgpack_stat_px[k] / imgpack_stat_pxn[k]);
+      }
     } else if (tot <= 0) printf("stored unchanged   (file %zu -> %zu bytes)\n", n, on);
   }
 #else

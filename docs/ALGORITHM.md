@@ -361,20 +361,29 @@ Packing:
    recording every token and every block (type, extent, and for a dynamic block where its
    code-length header sits).
 2. Undo the row filters to get the pixel bytes.
-3. Decide how each block will be written again (section 11.7), write the whole stream from the
+3. Decide how each block will be written again (section 11.9), write the whole stream from the
    recorded tokens and compare it with the original. A stream that does not come back bit for bit
    ends the attempt, and the PNG is stored unchanged.
-4. Code the pixels (11.3) and the recipe for the tokens, in whichever of three modes is smallest
-   (11.4 to 11.6).
+4. Code the pixels, band by band, each band in the way that suits it: byte by byte with the pixel
+   model (11.3), as a drawing (11.4), or at the max level bit by bit (11.5).
+5. Code the recipe for the tokens, in whichever of three modes is smallest (11.6 to 11.8).
 
 Unpacking decodes the pixel bytes, applies the row filters named by the filter bytes, obtains the
 tokens, writes the deflate blocks, adds the zlib header and Adler-32, cuts the stream into the
 original `IDAT` chunks with fresh checksums, and puts the untouched rest of the file around it.
 
 Everything outside the `IDAT` data is kept verbatim: the bytes in front of the first `IDAT` chunk
-and those after the last one. An interlaced PNG is handled as its seven passes, each a small
-image of its own. In an animated PNG the later frames live in other chunks and are kept as
-they are.
+and those after the last one. In an animated PNG the later frames live in other chunks and are
+kept as they are.
+
+An interlaced PNG stores the image as seven passes, each a coarse picture made of every eighth,
+fourth or second pixel. Coded one by one they predict badly, because a pixel's neighbours in its
+pass are up to eight pixels away in the image. So the passes are first woven back into ordinary
+rows, the rows are coded like any other image, and the unpacker takes them apart again; only the
+filter bytes of the pass rows travel separately, as a short stream of their own. This made
+interlaced photos about 20% smaller than coding the passes. (Interlaced images with fewer than
+8 bits per sample are rare and are still coded pass by pass, as is mode B, which follows the
+order of the deflate stream.)
 
 ### 11.3 The pixel model
 
@@ -400,15 +409,48 @@ What is coded is the miss `r = byte - P`, as a number from -128 to 127:
 
 - its **size class**, one of 14: 0, 1, 2, 3, 4-5, 6-7, 8-11, 12-15, 16-23, 24-31, 32-47, 48-63,
   64-127, and 128. This is one 16-way symbol, coded with the average of two adaptive tables
-  exactly as in section 6. The first table's context is the byte's place in the pixel, the
-  *energy* around it (|a - c| + |b - c| + |b - d| with `d` above-right, on a logarithmic scale) and the
-  class of the byte before it in the same pixel (0, 1, 2, 3 or more). The second table's context
-  is the place in the pixel, the class of the byte to the left, the class of the byte above, and
-  again the class of the byte before;
+  exactly as in section 6. The first table's context is the byte's place in the pixel, where
+  the *linear prediction* described below lies relative to `P` (13 steps), the *energy* around
+  the byte (|a - c| + |b - c| + |b - d| with `d` above-right, in 8 steps on a logarithmic scale)
+  and the class of the byte before it in the same pixel (0, 1, 2, 3 or more). The second table's
+  context is the place in the pixel, the class of the byte to the left, the class of the byte
+  above, and again the class of the byte before;
 - the **bits inside the class**, highest first, as single-bit decisions whose context is the
   place in the pixel, the class, the bit's position and the first two bits;
-- the **sign**, a single-bit decision whose context is the class and the signs of three earlier
-  misses: the byte before it in the pixel, the byte to the left and the byte above.
+- the **sign**, a single-bit decision whose context is the class, the signs of two earlier
+  misses (the byte before it in the pixel and the byte to the left), and on which side of `P`
+  the linear prediction lies.
+
+**The linear prediction.** The median predictor is hard to beat as the value a miss is measured
+from, but a second opinion about where the byte will fall is worth a great deal as a context.
+That second opinion is an adaptive linear prediction:
+
+```
+L = a + [ w1 (b - a) + w2 (c - a) + w3 (d - a) + w4 (aa - a) + w5 (bb - a) + w6 (dd - a) + w7 (cc - a)
+        + w8 (x - xa) + w9 (xb - xa) + w10 (xc - xa) + w11 (xd - xa) ]
+```
+
+`aa` is the byte two pixels to the left, `bb` two rows up, `dd` and `cc` one row up and two
+pixels to the right and to the left. The last four terms exist only for a byte that leans on
+another: `x` is that other byte in this pixel, and `xa`, `xb`, `xc`, `xd` are the same byte in
+the pixels to the left, above, above-left and above-right, so these terms are the steps the other
+channel took between the same places. Each byte position of the pixel has its own eleven weights.
+They start at `w1 = 0.75`, `w2 = -0.5` (for a leaning byte: `w8 = 1`) with the rest zero, and
+after every byte each weight moves toward what would have predicted it:
+
+```
+w_k  +=  (byte - L) * input_k / (16 + sum of all input_j squared) / 16
+```
+
+This is the normalized least-mean-squares rule. It is whole-number arithmetic throughout: the
+weights are fixed point with 16 fraction bits, kept within -4 to 4; the division is a
+multiplication by a reciprocal looked up from the leading five bits of the divisor; and every
+intermediate value fits in 32 bits, so every CPU computes the same thing.
+
+`L` is clamped to 0..255 and is not used as the prediction. What is used is `L - P` in 13 steps
+(0, 1, 2, 3-4, 5-8, 9-16 and beyond, either way). It tells the coder how large a miss to
+expect, because the two predictions disagree where the picture is hard to predict, and in which
+direction the miss will probably go.
 
 The filter byte of each row is a symbol of its own, in the context of the filter of the row
 above. The filter does not affect how the pixels are coded: the model always works on the
@@ -419,11 +461,93 @@ their bytes. They are coded directly: the high half of each byte in the context 
 the left and above (hashed into 4,096 tables), then the low half in the context of those two and
 the high half (65,536 tables).
 
-Bands: an image that is not interlaced is cut into bands of rows, one per 2 MB of filtered data
-and at most 16, each with its own tables and its own coded stream, so they run on separate
-cores. A band does not look at the row above its first row.
+Bands: the image is cut into bands of rows, one per 2 MB of filtered data and at most 16, each
+with its own tables and its own coded stream, so they run on separate cores. A band does not
+look at the row above its first row.
 
-### 11.4 Mode A: the compressor's own choices
+### 11.4 Drawings
+
+Screenshots, charts and drawings are a different kind of picture: large areas of one colour, a
+small set of colours that keep coming back, and shapes (letters, icons) that repeat exactly.
+Predicting such pixels byte by byte wastes effort. Saying "the same as its neighbour" or "the
+same as that earlier run" is cheaper. A band can therefore be coded as a *drawing*, pixel by
+pixel, each pixel being covered by one **token**:
+
+- **equal** to the pixel to the left, above, above-left or above-right (four tokens);
+- **from the colour cache**: 256 slots, addressed by a hash of the colour; every literal pixel
+  enters its slot. The slot number is coded as two 16-way symbols in the context of the colours
+  to the left and above. (Only for pixels of more than one byte.)
+- **a match**: copy up to 32,768 pixels from further back in the band, at one of the last three
+  distances used or at a new one. A new distance is written as rows up and columns across (each a
+  bit length plus bits, the columns with a sign), because copies in a picture come from straight
+  above or from a nearby column far more often than from anywhere else. The length follows, as a
+  bit length plus bits. A match may run past the end of a row and may overlap itself;
+- **a literal**: none of the above. The pixel's bytes go through the pixel model of 11.3.
+
+The token's kind is a 16-way symbol coded with the average of two tables. One is chosen by which
+of the four neighbours are equal to each other, how different the left neighbour is from the
+upper one (in a busy area a pixel rarely repeats a neighbour), and the kind of the token before.
+The other is chosen by the kinds of the tokens above and to the left.
+
+The pixel model is told about every pixel it did not code, so that a literal after a run of
+copies has the right contexts.
+
+Packing, a match is looked for only where a pixel differs from all four neighbours, through a
+hash chain over strings of three pixels (at most 32 links, within the last million pixels). A
+match is used only if describing it is estimated to cost less than what it replaces, and a
+cache hit only if the pixel would be an expensive literal. The estimate for a literal is one bit
+per byte plus two for each bit of the byte's distance from the median prediction (six bits flat
+for a palette image or a low bit depth); in true-colour and grey images a pixel that equals a
+neighbour would have been a token of its own and counts as half a bit. This keeps a photo-like
+region inside a screenshot from being chopped into short matches that cost more than they save,
+and keeps a match from swallowing a flat run that costs next to nothing anyway.
+
+Which way to code a band is decided for each band by trying. First a quick count on three stripes
+of 24 rows: what share of the pixels equal the one on their left or the one above, or begin a run
+of four pixels that the band held before, however far back. (A table remembers where the four
+pixels starting at every fourth pixel of the band were last seen, so one such repeat in four is
+found and each counts fourfold.) Under 40% the band is a photograph and is coded byte by byte
+without further ado. Otherwise both ways are tried on the stripes (on the whole band, if it is
+small or the image is interlaced), with a stripe's matches free to reach back to the start of
+the band as they will be in the real thing, and the band is coded the way that came out smaller.
+The band's first byte says which.
+
+### 11.5 The max level
+
+At the max level a band's bytes go through the mixing coder of section 8 instead of the adaptive
+tables. The prediction is the same, median plus lean, but the miss is coded as single-bit
+decisions: is it zero; its sign; its bit length, in unary; the bits below the leading one. Each
+decision is estimated from sixteen contexts.
+
+The contexts are those of the fast level (the classes of the misses to the left and above, the
+energy, the byte before in the pixel, the linear prediction) plus what the fast level cannot
+afford:
+
+- the signed misses to the left, above, above-left, above-right and two to the left, and those
+  of the two bytes before in the pixel;
+- how far other predictions lie from the one used: the left neighbour, the upper one, the plane
+  `a + b - c`, the upper-right neighbour, the straight continuations `2a - aa` and `2b - bb`,
+  and, for a leaning byte, each of four neighbours plus the step the other channel took from that
+  neighbour to this pixel;
+- the gradients between the neighbours; the brightness; and whether the pixel is in the first
+  column or row of an 8 x 8 grid, which matters for pictures that were JPEGs once;
+- several of the above combined with where the linear prediction lies.
+
+The bits below the leading one are the noisiest part. Their contexts include where two of the
+other predictions lie relative to the two values the bit decides between.
+
+Palette images and depths below 8 bits are coded bit by bit in the context of the bytes around
+them (left, above, above-left, above-right, two to the left, two above) in eleven combinations.
+
+A band that looks like a drawing is coded both as a drawing and bit by bit, and the smaller
+result is kept. Each band has its own coder state: 16 context tables of 1 MB plus the weights
+and correction maps, so a PNG at the max level needs about 17 MB per thread on top of the image.
+
+Like the JPEG max level this is slow: coding the pixels takes about seven times the work it
+takes at the fast level, in both directions. In return a photo comes out about 9% smaller than
+at the fast level.
+
+### 11.6 Mode A: the compressor's own choices
 
 Nearly every PNG is written by zlib, usually through libpng. zlib's compressor is deterministic:
 the same bytes and the same settings give the same stream. So for such a PNG the recipe can be
@@ -479,7 +603,7 @@ bytes. The packer reads that off the stream and marks those blocks in the block 
 PNGs tried (photos up to 12 megapixels, drawings, gradients, transparency) are all reproduced
 with no corrections. The packer tries miniz when none of zlib's settings fits.
 
-### 11.5 Mode C: the choices described
+### 11.7 Mode C: the choices described
 
 Some PNGs come from other compressors: zlib-ng (Pillow since version 11), libdeflate, zopfli,
 miniz at its slower settings, hand-written encoders. Emulating each is not practical. But all of
@@ -516,7 +640,7 @@ cost 3.8 KB in a packed file of 769 KB; 99.8% of its 304,000 matches are the fir
 list and all are full length. At Pillow's `compress_level=1`, which uses a single-probe
 compressor, most matches are the token-start place instead.
 
-### 11.6 Mode B: literals and matches as they are
+### 11.8 Mode B: literals and matches as they are
 
 Mode B codes the token stream itself, in order. A bit says literal or match (context: literals
 since the last match). A literal byte goes through the pixel model of 11.3. A match is its
@@ -525,13 +649,15 @@ a pixel, two pixels, two rows) or else as a bit length plus raw bits, followed b
 a size class plus bits. The bytes a match copies are not coded at all; the model is only told
 their values so that later contexts are right.
 
-This wins when copying is cheaper than predicting: flat drawings, screenshots, text, repeated
-patterns. For photos it loses to A and C, because a photo's deflate stream is full of short
-matches that each cost more to describe than the three or four well-predicted bytes they save.
-The packer tries mode B when the deflate stream is less than a third of the size of the data it
-holds, for palette and low-depth images, and always at the max level.
+This can win when the PNG's own matches are good ones: palette images, text, repeated patterns.
+For photos it loses to A and C, because a photo's deflate stream is full of short matches that
+each cost more to describe than the three or four well-predicted bytes they save; and for most
+screenshots and drawings a drawing band under mode A or C (11.4) is smaller, because its matches
+are found on whole pixels and its tokens cost less than deflate's. The packer tries mode B when
+the deflate stream is less than a third of the size of the data it holds, for palette and
+low-depth images, and always at the max level.
 
-### 11.7 Blocks and code lengths
+### 11.9 Blocks and code lengths
 
 The tokens say what the deflate stream contains; the blocks say how it is written. For each
 block the packer needs its extent, its type, and for a dynamic block the code lengths.
@@ -550,7 +676,7 @@ a block). Stored blocks, the padding bits in front of a stored block's length an
 block, and blocks of zero length are all representable, so any valid deflate stream can be
 written again.
 
-### 11.8 Getting the identical file back
+### 11.10 Getting the identical file back
 
 - The packer inflates with its own inflater, which accepts only a complete zlib stream with a
   correct Adler-32 and nothing after it, of exactly the size the header implies.
@@ -563,7 +689,7 @@ written again.
   also lead to storing the file unchanged, since the unpacker could not regenerate them.
 - The CRC-32 of the whole original file is checked after unpacking, as for a JPEG.
 
-### 11.9 Design notes
+### 11.11 Design notes
 
 Measured on twelve test PNGs (photos, textures, a screenshot, 8 and 16 bits; 11.6 MB), counting
 every byte as coded by the pixel model:
@@ -573,8 +699,69 @@ every byte as coded by the pixel model:
   the two, or choosing between them by recent error: worse than the median alone;
 - red, green, blue in file order against green first: 2.5% smaller;
 - two averaged tables against the first alone: 2.9% smaller;
-- the sign of the miss above as a third sign context: 0.4%;
+- the sign of the miss above as a third sign context: 0.4% (the linear prediction's side has
+  since taken that place);
 - bias cancellation per context (as in JPEG-LS): 0.6% worse.
+
+The linear prediction, measured on five images (a 3-megapixel phone photo, a 1024 x 768 photo,
+two small colour photos and a grey one; 3.7 MB packed before it existed):
+
+- as a context of the fast level: 5.3% smaller;
+- its inputs, each left out in turn: the two bytes two pixels to either side in the row above,
+  0.1% larger; two to the left and two above, 0.6%; the three steps of the other channel in the
+  row above, 2.1%;
+- without the term for the other channel's step in this pixel, most of the gain is lost: 2.1%
+  smaller on a photo instead of 6.8%. That term is what makes unpacking slower, because it is
+  known only once the byte before has been decoded;
+- used as the prediction itself instead of as a context (max level): 4.8% larger, and 7.8%
+  larger on the phone photo, which was a JPEG once and whose 8 x 8 structure the median
+  predictor happens to follow well. Averaged with the median prediction: 3.1% larger.
+
+Unpacking, the context of a byte must be ready before the byte can be decoded, and every
+mispredicted branch throws away work the processor had done ahead. Splitting the sum so that
+all but one term is added up one pixel ahead took the unpacking of a 3-megapixel photo from
+1,260 to 1,030 million cycles. Replacing the division in the weight update by a table of
+reciprocals made no measurable difference, and neither did letting the compiler vectorize the
+sums.
+
+The max level, on the same five images, relative to the fast level's coder with the same
+predictions (8.6% smaller to begin with, from binary decisions and twelve mixed contexts):
+
+- the signed misses above-left, above-right and two to the left: 0.6%;
+- the low bits seeing where other predictions lie: 0.4%;
+- the other channel's step taken from above-left and above-right as well: 0.3%;
+- the linear prediction as a context: 1.5%, and combined with the lean and the misses another 0.4%;
+- sixteen contexts instead of twelve: 0.4%;
+- a faster learning rate for the mixer than the JPEG coder uses (12 against 7): 0.1%;
+- bias cancellation of the prediction per context: 3.3% larger;
+- a finer scale for the linear prediction's distance, a context of the weighted misses around,
+  and the linear prediction as the choice of mixer weights: each within 0.05%, not kept.
+
+Drawings. Every test image on which drawing mode wins has at least 48% of its pixels repeating
+a neighbour, and no image below 40% gains from it, which is where the quick count draws the
+line; above it both ways are tried, because plenty of images with many repeats (a dithered
+palette picture, a screenshot full of photos) are still smaller byte by byte. Trying both on
+every band regardless added about a third to the time to pack a photo. Even with matches and
+cache hits weighed against the cost of literals, forcing drawing mode makes a photo about 11%
+larger and an Android screenshot with photo-like content 14% larger, so the choice matters.
+
+What a match replaces: counting every covered pixel as a literal made matches look better than
+they are where they run on into flat colour. Counting neighbour-equal pixels as half a bit made
+a screenshot 1% and simple drawings 1 to 9% smaller. In palette and 4-bit images it did the
+opposite (two dithered pictures came out 3 to 5% larger: there a pixel that repeats its
+neighbour is not cheap), so those keep the plain count.
+
+Repeats far apart: a canvas filled from a random generator with a short period has no pixel
+equal to a neighbour, yet repeats exactly every few thousand pixels. As a drawing it packs to
+20 KB; byte by byte it does not shrink at all, bit by bit it is 159 KB, the PNG is 182 KB
+(lossless WebP 19 KB, JPEG XL 314 KB). The quick count at first looked for repeated runs only
+inside a stripe and took it for a photograph. Counting repeats across the whole band costs 1
+to 5% of the time to pack a photo: about 2% for the count itself, and more where a smooth band
+of sky now reaches the 40% line and is tried both ways.
+
+Interlaced images: coding the seven passes as images of their own made three interlaced photos
+25% larger than the same pictures stored without interlacing. Weaving them back into rows first
+removed the difference.
 
 Bands cost little: a 3-megapixel photo packs 0.06% larger in 4 bands than in 1, and 0.42% larger
 in 16.
@@ -585,6 +772,14 @@ then took 260 KB instead of 3.8 KB. Walking 64 links instead of 128 makes a full
 photo 5% larger. Asking only "is there a longer match at the next byte" along 32 links, instead
 of running the full search there, changes the size by a few bytes and saves a sixth of the work.
 
-Where a 3-megapixel photo PNG's packed bytes go: about two thirds size classes, a fifth signs
-and a ninth the bits inside a class. Signs and low bits of camera noise do not compress, which
-is why lossless coding of a photo's pixels levels off at around two to three bits per byte.
+Where a 3-megapixel photo PNG's packed bytes go at the fast level: about two thirds size
+classes, a fifth signs and a ninth the bits inside a class. At the max level, by decision: is
+the miss zero, 26%; its sign, 17%; its bit length, 34%; the bits below the leading one, 22%.
+Signs and low bits of camera noise do not compress, which is why lossless coding of a photo's
+pixels levels off at around two to three bits per byte.
+
+Not done: 16-bit images are modelled a byte at a time, the low byte leaning on its high byte,
+instead of as 16-bit numbers; on photographs with real 16-bit detail JPEG XL is 1 to 4% smaller
+than the max level. And zlib's rule for storing an incompressible block uncoded is not part of
+the "as zlib would" block table, so a PNG written with a tiny memory level (blocks of a hundred
+tokens) carries two bytes per block.

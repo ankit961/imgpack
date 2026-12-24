@@ -9,7 +9,8 @@
  * That is 3 MB per megapixel for the image itself, plus the input and output buffers, plus per
  * thread about 4 MB when packing at the fast level (2 MB when unpacking) or 13 MB at the max level.
  * For a PNG: about four times its uncompressed pixel data plus the file itself to pack (some
- * 55 MB for a 3-megapixel RGB image), three times to unpack.
+ * 60 MB for a 3-megapixel RGB image), three times to unpack; at the max level about 17 MB more
+ * for every band being coded at once (120 and 100 MB for that image).
  * If memory runs short while packing, the file is stored unchanged inside the container (still a
  * valid result).
  */
@@ -27,7 +28,7 @@ extern "C" {
 #define IMGPACK_ERR_ARGS 3      /* bad arguments, or input of 4 GB or more */
 
 #define IMGPACK_FAST 1          /* quick to pack and to unpack */
-#define IMGPACK_MAX 2           /* smallest files, several times the CPU work (JPEG); for a PNG it only makes the packer try harder */
+#define IMGPACK_MAX 2           /* smallest files, several times the CPU work */
 
 /* Pack a file (a JPEG or a PNG). Any input is accepted: what cannot be repacked is stored as is.
    On IMGPACK_OK, *out is a new buffer of *out_len bytes; release it with imgpack_free.

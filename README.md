@@ -1,7 +1,7 @@
 # imgpack
 
 A lossless repacker for JPEG and PNG files. It makes an ordinary (baseline) JPEG about 20% smaller
-and a PNG photo about 40% smaller, and gives back the identical file, byte for byte.
+and a PNG photo 40 to 60% smaller, and gives back the identical file, byte for byte.
 
 imgpack was built for one job: a phone takes photos, a server needs the exact original files, and
 the upload is slow. Pack on the phone, send less, unpack on the server.
@@ -10,7 +10,9 @@ the upload is slow. Pack on the phone, send less, unpack on the server.
   step of JPEG (Huffman coding) is replaced by a better one, and put back on the other side.
 - **PNG**: the compression inside the PNG (deflate) is undone, the pixels are coded with a model
   made for pixels, and the unpacker redoes the deflate step exactly as the original program did
-  it, so the same PNG file comes out, not just the same picture.
+  it, so the same PNG file comes out, not just the same picture. On the test images the max
+  level comes out smaller than lossless JPEG XL at its default effort and than lossless WebP,
+  for photos, screenshots and drawings alike (see Results).
 - **Anything else** (JPEG XL, WebP, HEIC, progressive JPEG, any other file) is stored unchanged.
   A JPEG XL file is already packed about as far as it goes: on the test images the general
   compressors xz and zstd made `.jxl` files 0.01% to 0.3% larger.
@@ -59,36 +61,57 @@ file is signs and low-order bits that nothing tried so far can predict.
 
 The same three photos saved as PNG by different programs, each with its default settings:
 
-| PNG written by | PNGs | imgpack | Saving | How it was repacked |
+| PNG written by | PNGs | imgpack fast | imgpack max | How it was repacked |
 |---|---|---|---|---|
-| Android (`Bitmap.compress`, Android 16) | 11,301.9 KB | 6,390.7 KB | 43.5% | zlib level 6 reproduced exactly |
-| macOS ImageIO (`sips`) | 11,858.0 KB | 6,277.7 KB | 47.1% | zlib level 1 reproduced exactly |
-| ImageMagick 7 (libpng) | 11,148.1 KB | 6,393.2 KB | 42.7% | zlib level 7 reproduced exactly |
-| OpenCV 4.11 (`cv2.imwrite`) | 14,471.5 KB | 6,390.0 KB | 55.8% | zlib level 1, RLE, reproduced exactly |
-| Pillow 11.3 (`Image.save`, zlib-ng) | 10,820.6 KB | 6,433.4 KB | 40.5% | not zlib: its choices are described (mode C) |
-| Chromium 156 (`canvas.toBlob`; adds an alpha channel) | 15,350.1 KB | 6,428.5 KB | 58.1% | miniz reproduced exactly |
+| Android (`Bitmap.compress`, Android 16) | 11,301.9 KB | 6,031.1 KB (46.6% smaller) | 5,498.7 KB (51.3%) | zlib level 6 reproduced exactly |
+| macOS ImageIO (`sips`) | 11,858.0 KB | 5,881.8 KB (50.4%) | 5,346.5 KB (54.9%) | zlib level 1 reproduced exactly |
+| ImageMagick 7 (libpng) | 11,148.1 KB | 6,033.7 KB (45.9%) | 5,501.2 KB (50.7%) | zlib level 7 reproduced exactly |
+| OpenCV 4.11 (`cv2.imwrite`) | 14,471.5 KB | 6,030.5 KB (58.3%) | 5,498.0 KB (62.0%) | zlib level 1, RLE, reproduced exactly |
+| Pillow 11.3 (`Image.save`, zlib-ng) | 10,820.6 KB | 6,073.8 KB (43.9%) | 5,541.4 KB (48.8%) | not zlib: its choices are described (mode C) |
+| Chromium 156 (`canvas.toBlob`; adds an alpha channel) | 15,350.1 KB | 5,934.7 KB (61.3%) | 5,492.9 KB (64.2%) | miniz reproduced exactly |
 
 ffmpeg's PNG encoder is reproduced exactly as well; matplotlib and imageio write through Pillow
 and behave like it.
 
 The packed sizes are nearly the same whatever wrote the PNG, because what is stored is the pixels
-plus a short recipe for the original compression. For comparison, the same pixels take 6,767.4 KB
-as lossless WebP and 5,538.1 KB as lossless JPEG XL, but neither of those can give the PNG file
-back, only the picture. (And the JPEGs these pixels came from are 1,389.7 KB: if a JPEG exists,
-send the JPEG.)
+plus a short recipe for the original compression. (And the JPEGs these pixels came from are
+1,389.7 KB: if a JPEG exists, send the JPEG.)
 
-Other PNGs from the test suite:
+Savings depend on the content: about 40 to 60% for colour photos at the fast level and a few
+points more at max, 15 to 20% for grey photos and textures (PNG already does well there), 50 to
+90% for screenshots and drawings, and little for images of a few hundred bytes.
 
-| | PNG | imgpack |
-|---|---|---|
-| 44 PNGs written with zlib at every level and strategy | 12,207.0 KB | 40.3% smaller |
-| 33 ImageMagick PNGs (grey, palette, 16-bit, alpha, interlaced, ...) | 28,953.8 KB | 38.4% smaller |
-| 12 sample PNGs (photos, textures, text, a microscope slide) | 3,420.2 KB | 29.8% smaller |
-| 7 screenshots and drawings (macOS, Android, UI mock-ups) | 4,416.3 KB | 42.5% smaller |
+### PNG against lossless JPEG XL and WebP
 
-Savings depend on the content: 40% to 55% for colour photos, 10% to 20% for grey photos and
-textures (PNG already does well there), 25% to 50% for screenshots, and little for images of a
-few hundred bytes.
+JPEG XL and WebP have lossless modes that store the pixels of a picture. They cannot give the
+PNG file back, only an image with the same pixels, so they do not replace imgpack where the exact
+file matters. They are the natural yardstick for how well the pixels are coded, though. Sizes in
+KB for 31 test images; imgpack's include everything needed to rebuild the PNG file.
+
+| | PNG | imgpack fast | imgpack max | JPEG XL, effort 7 | JPEG XL, effort 9 | WebP, `-z 6` | WebP, `-z 9` |
+|---|---|---|---|---|---|---|---|
+| 3 phone photos, 3 MP | 11,148.1 | 6,033.7 | 5,501.2 | 5,538.1 | 5,395.2 | 6,767.4 | 6,729.5 |
+| 3 photos scaled to 1024 x 768 | 3,247.0 | 1,862.0 | 1,760.3 | 1,770.1 | 1,748.2 | 2,083.7 | 2,051.9 |
+| 5 other colour photos | 2,621.4 | 1,602.9 | 1,533.6 | 1,555.8 | 1,544.8 | 1,654.4 | 1,623.6 |
+| 5 grey photos and textures | 831.7 | 697.3 | 669.2 | 688.5 | 681.6 | 755.4 | 733.2 |
+| 1 scanned text | 42.7 | 39.1 | 37.4 | 39.9 | 39.4 | 43.1 | 41.3 |
+| 2 screenshots (macOS, Android) | 4,218.2 | 2,122.1 | 1,848.8 | 2,568.5 | 2,194.4 | 2,550.9 | 2,442.4 |
+| 6 drawings, charts and UI mock-ups | 882.4 | 97.4 | 91.5 | 234.6 | 155.2 | 96.3 | 92.1 |
+| 3 palette images | 529.7 | 432.1 | 353.4 | 519.3 | 498.4 | 488.7 | 479.5 |
+| 3 others (alpha, 4-bit grey, a mask) | 917.2 | 534.8 | 495.0 | 499.2 | 491.6 | 604.1 | 574.5 |
+| **all 31** | 24,438.4 | 13,421.5 | 12,290.5 | 13,414.0 | 12,748.8 | 15,044.1 | 14,768.0 |
+
+- **imgpack max** is smaller than JPEG XL at its default effort (7) in every group: 8.4% overall,
+  0.6 to 1.4% on colour photos, 28% on screenshots, 61% on drawings. Image by image it is smaller
+  on 29 of the 31; a microscope slide comes out 2.4% larger and a photo of a cat 0.9%. It is
+  smaller than WebP in every group too, though only just (0.6%) than WebP's slowest setting on
+  drawings.
+- Against JPEG XL at effort 9 it is 3.6% smaller overall, but 2.0% larger on the phone photos
+  and 0.7% larger on the scaled photos and on the last group. Effort 9 takes about seven times
+  as long to encode as imgpack max takes to pack the same files.
+- **imgpack fast** is level with JPEG XL's default overall (0.1% larger): 3 to 9% larger on
+  colour photos, 17% smaller on screenshots, less than half the size on drawings. It is 11%
+  smaller than WebP's default.
 
 ### JPEG speed
 
@@ -117,26 +140,36 @@ The max level takes about ten times as long as fast.
 A PNG takes far more work than a JPEG, for two reasons: there are nine million bytes to code in a
 3 MP image instead of the JPEG's few hundred thousand numbers, and the unpacker has to redo the
 original deflate compression, which costs about what the program that wrote the PNG spent on it.
-CPU work for one 3 MP photo on one thread, in millions of CPU cycles (best of three runs). A
-million cycles is about a quarter of a millisecond on an idle core of the test machine, so these
-are roughly 0.2 to 0.8 seconds; the machine was busy during the measurements, so no wall-clock
-table is given.
+CPU work for one 3 MP photo on one thread, in millions of CPU cycles (best of five runs at the
+fast level, of two at max). A million cycles is about a quarter of a millisecond on an idle core
+of the test machine; the machine was busy during the measurements, so no wall-clock table is given.
 
-| PNG written by | Pack | Unpack |
-|---|---|---|
-| macOS ImageIO (zlib level 1) | 910 | 760 |
-| OpenCV (zlib level 1, RLE) | 930 | 710 |
-| Chromium canvas (miniz, four bytes per pixel) | 1,450 | 980 |
-| Pillow (zlib-ng level 6) | 2,050 | 1,780 |
-| Android (zlib level 6) | 2,520 | 2,350 |
-| ImageMagick (zlib level 7) | 3,320 | 3,060 |
+| PNG written by | Pack, fast | Unpack, fast | Pack, max | Unpack, max |
+|---|---|---|---|---|
+| macOS ImageIO (zlib level 1) | 1,240 | 1,090 | 8,780 | 6,530 |
+| OpenCV (zlib level 1, RLE) | 1,280 | 1,070 | 11,550 | 6,540 |
+| Chromium canvas (miniz, four bytes per pixel) | 1,780 | 1,340 | 12,070 | 7,260 |
+| Pillow (zlib-ng level 6) | 2,380 | 2,150 | 7,750 | 7,610 |
+| Android (zlib level 6) | 2,880 | 2,730 | 10,010 | 8,170 |
+| ImageMagick (zlib level 7) | 3,660 | 3,410 | 10,920 | 9,190 |
 
-Roughly 600 million of those cycles are the pixel coding, which is spread over the cores;
-redoing the deflate step runs on one. A PNG saved at zlib level 9 takes about twice as long as
-one saved at level 7. For comparison, the fast JPEG level needs 107 million cycles to pack and
-77 to unpack a photo of the same size. Both levels code a PNG the same way; `max` only tries all
-three ways of describing the deflate stream instead of picking by rule of thumb, and rarely
-changes the result.
+At the fast level roughly 950 million of those cycles are the pixel coding, which is spread over
+the cores; redoing the deflate step runs on one. A PNG saved at zlib level 9 takes about twice as
+long as one saved at level 7. The max level spends about 5,500 million cycles more on the pixels
+when unpacking and 5,000 to 10,000 million more when packing, where it also tries all three ways
+of describing the deflate stream; the pixel work is spread over the cores.
+
+For comparison, on the same photos and one thread: JPEG XL takes 14,600 million cycles to encode
+at effort 7 and 75,600 at effort 9, and 1,300 to 1,500 to decode; WebP takes 4,500 to encode at
+its default and 40,300 at its slowest setting, and 170 to decode. So imgpack fast packs four to
+twelve times faster than JPEG XL's default encodes, and imgpack max in half to four fifths of its
+time. Unpacking is the other way round: the fast level takes from about as long as JPEG XL's
+decoder to two and a half times as long, depending on the PNG's zlib level, and the max level
+five to seven times as long, because its coder does the same work in both directions.
+
+Use the fast level on a phone. The max level suits places where bytes matter more than seconds.
+For scale, the fast JPEG level needs 107 million cycles to pack and 77 to unpack a photo of the
+same size.
 
 ### Memory
 
@@ -151,9 +184,11 @@ Peak memory for a JPEG with all cores in use:
 That is about 3 MB per megapixel for the image itself, plus the input and output buffers, plus
 per thread about 4 MB when packing at the fast level, 2 MB when unpacking, or 13 MB at the max level.
 
-A PNG needs about four times its uncompressed pixel data to pack and three times to unpack:
-54 to 62 MB to pack and 36 to 42 MB to unpack a 3 MP RGB image, 83 and 49 MB with an alpha
-channel.
+A PNG at the fast level needs about four times its uncompressed pixel data to pack and three
+times to unpack: 60 to 66 MB to pack and 35 to 42 MB to unpack a 3 MP RGB image, 91 and 48 MB
+with an alpha channel. The max level adds about 17 MB for every band being coded at once (one
+per thread, and at most one per 2 MB of pixel data): 115 to 120 MB to pack and about 100 MB to
+unpack the same image, which has four bands; 158 and 128 MB with an alpha channel.
 
 ## Build
 
@@ -284,10 +319,19 @@ the result compressed with deflate, nearly always by the zlib library.
 1. Inflate the PNG's image data, noting every choice the compressor made: where it copied an
    earlier string (a match) and where it stored a byte as it is (a literal), and where its blocks
    begin and end.
-2. Undo the row filters to get the pixel bytes, and code them with a pixel model: each byte is
-   predicted from the bytes to its left and above (and from the colour channel before it), and
-   the distance from the prediction is coded with the same adaptive tables and rANS coder as the
-   fast JPEG level. The image is split into bands of rows that run on separate cores.
+2. Undo the row filters to get the pixel bytes, and code them. The image is split into bands of
+   rows that run on separate cores, and each band is coded in the way that suits it:
+   - **Byte by byte**, for photographs. Each byte is predicted from the bytes to its left and
+     above and from the colour channel before it, and the distance from the prediction is coded
+     with the same adaptive tables and rANS coder as the fast JPEG level. A second, adaptive
+     prediction (a weighted sum of eleven neighbouring differences whose weights keep learning)
+     is not used as the prediction but as a hint: where it lies relative to the first tells the
+     coder how large a miss to expect and in which direction.
+   - **As a drawing**, for screenshots, charts and flat artwork. Each pixel is a token: the same
+     as a neighbour, a colour seen before (a cache of 256), a run copied from further back, or,
+     failing all of those, coded byte by byte as above.
+   - **Bit by bit**, at the max level. The same predictions, but every decision about a byte is
+     a single bit estimated from sixteen contexts that are blended, as in the max JPEG level.
 3. Record how to redo the compression. Three ways, and the packer keeps the smallest:
    - **A, zlib's own choices.** The library contains a step-for-step re-implementation of zlib's
      compressor. The packer finds the settings (level, strategy, memory level, window) whose
@@ -301,8 +345,8 @@ the result compressed with deflate, nearly always by the zlib library.
      and each of the PNG's choices is coded against that search: nearly always "the longest
      match found, at full length", which costs almost nothing.
    - **B, literals and matches as they are.** Only the bytes the PNG stored as literals go through
-     the pixel model; its matches are coded explicitly. Best for drawings and screenshots, where
-     copying earlier pixels beats predicting them.
+     the pixel model; its matches are coded explicitly. Sometimes best for palette images and
+     repeated patterns.
 4. The unpacker decodes the pixels, re-applies the row filters, redoes the deflate compression
    from the recipe, cuts the result into the original IDAT chunks, and checks a CRC-32 of the
    whole file. Everything else in the PNG (header, colour profile, text, the chunk layout) is kept
@@ -333,19 +377,23 @@ tests/run_all.sh /path/to/a/few/photos [/path/to/other/images]
 ```
 
 What the current code passed, with three photos and fifteen other images as input (98 JPEG and
-123 PNG test files per level):
+135 PNG test files per level):
 
 - every file restored byte for byte, at both levels, with the sanitizers clean; for the PNGs
-  also with each of the three modes forced in turn;
+  also with each of the three modes forced in turn, and with every band coded plainly, as a
+  drawing, and as a drawing under mode C;
 - every PNG the test wrote with zlib (all ten levels, five strategies, several memory levels
   and window sizes) reproduced from the settings alone, with no corrections; the same for a
   further 1,100 PNGs written with zlib at random settings, sizes and chunkings; and the same for
-  eleven PNGs saved from a Chromium canvas (miniz), from one pixel to twelve megapixels;
+  thirteen PNGs saved from a Chromium canvas (miniz), up to twelve megapixels;
+- 22 files packed by the first release with PNG support, which wrote a different PNG chunk,
+  unpacked to the right PNGs;
 - the same packed bytes with 1 thread, 8 threads and the no-threads build, and with every forced
   band count tried;
 - thread sanitizer clean with 8 threads on 8 bands;
-- 828 deliberately damaged packed files: each one rejected cleanly or unpacked to the right
-  file, with no crash and no hang;
+- 1,288 deliberately damaged packed files, and 12,220 more in a longer run of the PNG test
+  (`IMGPACK_DAMAGE=13`): each one rejected cleanly or unpacked to the right file, with no crash
+  and no hang;
 - 1,440 forced out-of-memory failures: each one reported or survived, with no crash and no wrong file;
 - identical packed bytes from the NEON build on 64-bit ARM, the SSE2 build on x86-64 and the
   plain C build, and on an Android 16 (arm64) emulator, where the Java wrapper also round-tripped
@@ -363,10 +411,14 @@ What the current code passed, with three photos and fifteen other images as inpu
   (zlib-ng, libdeflate, zopfli, a hand-written encoder) has its compression choices described
   one by one, which works well for compressors that search the way zlib does and less well the
   further they stray. Tried so far: zlib, zlib-ng (through Pillow) and miniz (through Chromium).
+- **16-bit PNGs are modelled a byte at a time.** They shrink, but on photographs with real
+  16-bit detail lossless JPEG XL is 1 to 4% smaller than the max level.
 - **In an animated PNG only the first frame is repacked**; the others are kept as they are.
 - **Both ends need the library.** A packed file is not a picture until it is unpacked.
-- **The format carries a version tag** (`IMP4`). A change to the model changes the tag; there is
-  no promise yet that later versions will read today's files, so do not use it for archives.
+- **The format carries a version tag** (`IMP4`). There is no promise yet that later versions
+  will read today's files, so do not use it for archives. So far nothing has been dropped: the
+  PNG coding was replaced once, under a new chunk number, and files packed with the earlier one
+  still unpack.
 - **Not yet measured on phone hardware.** The timings above come from one Apple-silicon Mac. On
   Android the code has run on an emulator only. For iOS it compiles, and the Swift wrapper has run
   on macOS. The 32-bit ARM build compiles and has not been run.
@@ -384,7 +436,7 @@ What the current code passed, with three photos and fifteen other images as inpu
 | `android/` | CMake build, JNI glue and the Java class |
 | `ios/` | the Swift wrapper |
 | `check_folder.sh` | try it on a folder of JPEGs and PNGs |
-| `tests/` | the stress tests, and three small PNGs saved from a browser canvas |
+| `tests/` | the stress tests, three small PNGs saved from a browser canvas, and files packed by the first PNG release that must keep unpacking |
 | `docs/` | algorithm and file format |
 | `explainer/` | interactive walk-through |
 | `LICENSE` | the MIT license |
@@ -397,13 +449,17 @@ The ideas are established ones, combined:
 - context mixing as in the PAQ and lpaq family (Mahoney);
 - adaptive multi-symbol probability tables as in AV1;
 - rANS (Duda), with word-wise renormalization and interleaved states as in Giesen's ryg_rans;
-- for PNG: the median predictor of JPEG-LS (LOCO-I, Weinberger, Seroussi and Sapiro); restoring a
-  deflate stream by recomputing the compressor's choices and noting the differences, as in
-  precomp and preflate (Schnaader, Steinke); and zlib itself (Gailly and Adler), whose compressor
-  is followed step for step.
+- for PNG: the median predictor of JPEG-LS (LOCO-I, Weinberger, Seroussi and Sapiro); an adaptive
+  linear predictor trained by normalized least mean squares, long used in lossless audio and
+  image coders, here as a context instead of as the prediction; for drawings, neighbour-equal
+  tokens, a colour cache and copies measured in pixels, as in lossless WebP; restoring a deflate
+  stream by recomputing the compressor's choices and noting the differences, as in precomp and
+  preflate (Schnaader, Steinke); and zlib itself (Gailly and Adler), whose compressor is followed
+  step for step.
 
-Comparisons use libjxl 0.11.1 (`cjxl --lossless_jpeg=1 -e 7` for JPEGs, `cjxl -d 0 -e 7` for
-pixels) and libwebp 1.6.0 (`cwebp -lossless -z 6`).
+Comparisons use libjxl 0.11.1 (`cjxl --lossless_jpeg=1 -e 7` for JPEGs, `cjxl -d 0` at `-e 7`,
+its default effort, and at `-e 9` for pixels) and libwebp 1.6.0 (`cwebp -lossless` at `-z 6`,
+its default, and at `-z 9`).
 
 ## License
 

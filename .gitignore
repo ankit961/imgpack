@@ -9,6 +9,7 @@ build/
 
 # packed files and scratch output
 *.imp
+!/tests/old_format/*.imp
 __pycache__/
 
 # editor and OS files
