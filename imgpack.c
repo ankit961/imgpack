@@ -30,7 +30,11 @@
  * did it (see "PNG" below). At IMGPACK_MAX the pixel model feeds the mixing coder of the max
  * JPEG level instead, and all three ways of describing the deflate stream are tried. Bands of rows
  * that are mostly flat colour (screenshots, drawings) are coded as drawings: tokens for a pixel
- * that equals a neighbour, a colour seen before, or a run copied from further back.
+ * that equals a neighbour, a colour seen before, or a run copied from further back. A band of a
+ * picture that was a JPEG once, which shows in every pixel being an output of the JPEG colour
+ * conversion, is coded as the Y, Cb and Cr that the pixels came from. The max level has a second
+ * pixel model for photographs, built on a linear prediction that is the least-squares fit to the
+ * band so far.
  *
  * The ideas are established ones, combined: block-edge prediction and band threading as in
  * Dropbox's Lepton (after Lakhani), context mixing as in the PAQ/lpaq family, adaptive
@@ -1967,6 +1971,8 @@ static u8 ZSL[288], ZSD[30];                /* code lengths of the fixed trees *
 static u8 PEQ[768], PE8[768], PRC[129];     /* pixel model: energy bucket (fine, and in 8 steps), residual size class */
 static u16 PLR[16];                         /* pixel model: 2^17 / (i + 16.5), the reciprocals for the linear prediction's step */
 static u8 PQT[2048];                        /* pixel model: a signed difference in 13 steps */
+static i16 YC_RR[256], YC_BB[256], YC_IB[512];  /* JPEG's colour conversion: what Cr adds to red and Cb to blue; and from blue's addition back to Cb (-1: none gives it) */
+static i32 YC_GR[256], YC_GB[256];              /* green: the parts from Cr and Cb, scaled up by 2^16 (the half that rounds is in the second) */
 
 static void png_tables(void)
 {
@@ -1978,6 +1984,13 @@ static void png_tables(void)
   for (int i = 0; i < 16; i++) PLR[i] = (u16)((262144 + (2 * i + 33) / 2) / (2 * i + 33));
   for (int v = -1024; v < 1024; v++) { const int m = v < 0 ? -v : v, q = m < 3 ? m : (m < 5 ? 3 : (m < 9 ? 4 : (m < 17 ? 5 : 6))); PQT[v + 1024] = (u8)(v < 0 ? 6 - q : 6 + q); }
   for (int a = 0; a <= 128; a++) { const int e = bitlen((u32)a); PRC[a] = (u8)(a < 4 ? a : (e <= 6 ? 4 + 2 * (e - 3) + ((a >> (e - 2)) & 1) : 5 + e)); }
+  for (int i = 0; i < 256; i++) {                 /* libjpeg's tables: 1.402, 1.772, 0.71414 and 0.34414 as 16-bit fractions */
+    const int x = i - 128;
+    YC_RR[i] = (i16)((91881 * x + 32768) >> 16); YC_BB[i] = (i16)((116130 * x + 32768) >> 16);
+    YC_GR[i] = -46802 * x; YC_GB[i] = -22554 * x + 32768;
+  }
+  for (int i = 0; i < 512; i++) YC_IB[i] = -1;
+  for (int i = 0; i < 256; i++) YC_IB[YC_BB[i] + 256] = (i16)i;
 }
 FINL int zdcode(u32 dist) { const u32 d = dist - 1; if (d < 4) return (int)d; const int b = bitlen(d) - 1; return 2 * b + (int)((d >> (b - 1)) & 1); }
 
@@ -2888,6 +2901,48 @@ static void pfs_close(FS *f, Coder *z, const int enc)
   if (z->nleft || z->xa != RANS_L || z->xa2 != RANS_L || z->xb != RANS_L || z->dp != z->dend) z->bad = 1;
 }
 
+/* The fitted linear prediction of the max level's second model (see px_byte_max2): a prediction from the byte to the
+   left, how far up to ten neighbours lie from it and, for a byte that leans on others, the steps those took. Its weights
+   are the least-squares fit to the bytes coded so far in the band. The sums of the products of the inputs, and of each
+   input with the value that came, are kept exactly; they are halved every PFIT_HALF bytes so that the distant past counts
+   less, and every PFIT_EVERY bytes the weights take one Gauss-Seidel step toward the solution, pulled a little toward
+   the weights they started from. Whole numbers throughout: an input is below 256 in size, a sum below 2^31, a weight at
+   most 4 (as 2^18), and the largest intermediate value below 2^53. */
+#define PGN 20                                  /* most inputs: ten neighbours and five for each of two bytes leaned on */
+#define PFIT_EVERY 64
+#define PFIT_HALF 16384
+#define PFIT_NU 64
+typedef struct { i64 c[PGN * (PGN + 1) / 2], b[PGN]; i32 w[PGN], w0[PGN], x[PGN]; int n, cnt, base; } PFit;
+FINL int pfit_predict(const PFit *f)
+{
+  i32 acc = 32768;
+  for (int i = 0; i < f->n; i++) acc += f->w[i] * f->x[i];
+  const int v = f->base + (acc >> 16);
+  return v < 0 ? 0 : (v > 255 ? 255 : v);
+}
+static NOINL void pfit_step(PFit *f)
+{
+  const int n = f->n;
+  for (int i = 0; i < n; i++) {
+    const i64 *ci = f->c + i * (i + 1) / 2;
+    i64 s = f->b[i] * 65536 + (i64)PFIT_NU * f->w0[i];
+    for (int j = 0; j < i; j++) s -= ci[j] * f->w[j];
+    for (int j = i + 1; j < n; j++) s -= f->c[j * (j + 1) / 2 + i] * f->w[j];
+    const i64 v = s / (ci[i] + PFIT_NU);
+    f->w[i] = (i32)(v > 262144 ? 262144 : (v < -262144 ? -262144 : v));
+  }
+}
+/* The byte is known: y is how far it lay from the byte to the left. */
+FINL void pfit_learn(PFit *f, const int y)
+{
+  i64 *c = f->c; const int n = f->n;
+  for (int i = 0; i < n; i++) { const i32 xi = f->x[i]; for (int j = 0; j <= i; j++) *c++ += xi * f->x[j]; f->b[i] += xi * y; }
+  if (!(++f->cnt % PFIT_EVERY)) {
+    pfit_step(f);
+    if (f->cnt >= PFIT_HALF) { for (int i = 0; i < n * (n + 1) / 2; i++) f->c[i] /= 2; for (int i = 0; i < n; i++) f->b[i] /= 2; f->cnt = PFIT_HALF / 2; }
+  }
+}
+
 /* The adaptive linear prediction of one byte (see plin_prep): its inputs, the part of the sum that is ready before the
    pixel's own bytes are known, the byte to the left, and the byte the lean looks back to (with a mask: is there one). */
 typedef struct { i32 x[12]; i32 acc, energy; int base, ca, m7, pred; } PLin;
@@ -2897,12 +2952,17 @@ typedef struct {
   int bpp, direct, old; i8 src[8];                /* old: a file of the earlier PNG coding is being read; src: which earlier byte of the pixel a byte leans on, or -1 */
   size_t pos0, rb, stride; int up, up2; u32 row;  /* the current row: where it starts, its bytes, whether the row above (and the one above that) may be looked at, its number */
   u8 *ec, *ep; i8 *rc, *rp; void *rowmem;         /* per byte of the current and the previous row: size class, signed miss */
+  u8 *am, *amp, *af, *afp;                        /* max level, second model: how far the median and the fitted prediction were off */
   i16 m[8];                                       /* this pixel: how far each byte was from its prediction before the lean */
   i32 lw[8][12];                                  /* the weights of the adaptive linear prediction, per byte of the pixel */
   PLin lin[8];                                    /* the prediction being prepared for the next byte of each kind */
+  PFit *fit;                                      /* max level, second model: the fitted predictions, PX_FITS of them (see px_byte_max2) */
+  int ycc, gx, gy;                                /* the bytes are (Y, Cb, Cr); where the JPEG's 8 x 8 blocks begin */
 } PX;
 
-static int px_init(PX *p, const Png *g, Coder *z, u8 *U, int old)
+#define PX_FITS 16                               /* one for each byte of the pixel, and for a decoded JPEG three more for each of its three planes */
+/* ycc: the bytes are (Y, Cb, Cr), none leans on another (0, or 1 + where the JPEG's blocks begin); fits: the max level's second model is used */
+static int px_init(PX *p, const Png *g, Coder *z, u8 *U, int old, int ycc, int fits)
 {
   const size_t rbmax = (size_t)(((u64)g->w * (u64)g->chans * (u64)g->depth + 7) / 8) + 2;
   memset(p, 0, sizeof *p);
@@ -2913,10 +2973,14 @@ static int px_init(PX *p, const Png *g, Coder *z, u8 *U, int old)
     for (int k = 1; k < g->bpp; k += 2) p->src[k] = (i8)(k - 1);                 /* a low byte leans on its high byte */
     if (g->ctype == 2 || g->ctype == 6) { p->src[2] = 0; p->src[4] = 2; }
   }
+  if (ycc) { p->ycc = 1; p->gx = (ycc - 1) & 7; p->gy = (ycc - 1) >> 3; for (int k = 0; k < 8; k++) p->src[k] = -1; }
   for (int k = 0; k < 8; k++) { if (p->src[k] >= 0) p->lw[k][7] = 65536; else { p->lw[k][0] = 49152; p->lw[k][1] = -32768; } }      /* the step of the byte before, or most of the plane through three neighbours */
-  p->rowmem = calloc(rbmax, 4);
+  if (rbmax > ((size_t)-1 - PX_FITS * sizeof(PFit)) / 8) return 0;
+  p->rowmem = calloc(1, rbmax * 8 + (fits ? PX_FITS * sizeof(PFit) : 0));
   if (!p->rowmem) return 0;
   p->ec = (u8 *)p->rowmem; p->ep = p->ec + rbmax; p->rc = (i8 *)(p->ep + rbmax); p->rp = p->rc + rbmax;
+  p->am = (u8 *)(p->rp + rbmax); p->amp = p->am + rbmax; p->af = p->amp + rbmax; p->afp = p->af + rbmax;
+  if (fits) p->fit = (PFit *)(void *)(p->afp + rbmax);
   return 1;
 }
 /* The adaptive linear prediction of a byte: the byte to the left plus a weighted sum of how far other bytes lie from it
@@ -2971,6 +3035,7 @@ FINL void px_row_begin(PX *p, size_t pos0, size_t rb, int up, int up2, u32 row)
 {
   u8 *t = p->ec; p->ec = p->ep; p->ep = t;
   i8 *s = p->rc; p->rc = p->rp; p->rp = s;
+  t = p->am; p->am = p->amp; p->amp = t; t = p->af; p->af = p->afp; p->afp = t;
   p->pos0 = pos0; p->rb = rb; p->stride = rb + 1; p->up = up; p->up2 = up2; p->row = row;
   if (!p->direct && !p->old) for (int ch = 0; ch < p->bpp && (size_t)ch < rb; ch++) plin_prep(p, &p->lin[ch], 1 + (size_t)ch, ch);
 }
@@ -3026,12 +3091,205 @@ FINL void px_byte(PX *p, FS *f, Coder *z, const int enc, const int coded, const 
   p->ec[x] = (u8)cls; p->rc[x] = (i8)r; p->m[ch] = (i16)(U[q] - Ps);
 }
 
+/* ---------- PNG: pictures that were JPEGs ----------
+   A JPEG holds a brightness Y and two colour values Cb and Cr for each pixel, and its decoder turns the three whole
+   numbers into red, green and blue: R = Y + f(Cr), B = Y + g(Cb), G = Y + h(Cb, Cr), each held to 0..255. Only about
+   a quarter of all (R, G, B) come out of that, so a PNG that was written from a decoded JPEG can be told from any other
+   picture: every pixel is one of them. For such a band the three numbers that went in are coded instead of the three that
+   came out: nothing is spent on colours that cannot occur, and Cb and Cr are two smooth planes that cost little. No byte
+   leans on another then.
+
+   The conversion is libjpeg's (the one in libjpeg-turbo, so Android, ImageMagick, OpenCV, Pillow and most others). A
+   decoder whose green table differs from it here and there by one is followed by a list of those places; a pixel that
+   still does not fit (after clipping at 0 or 255 it may fit no nearby triple) is listed with how far it is off:
+     u8 where the JPEG's 8 x 8 blocks begin: column + 8 * row, each 0..7 (the max level's second model uses it)
+     u8 changes, per change u8 Cb, u8 Cr, u8 by how much (1 or 255)
+     number of pixels listed, per pixel: how many pixels after the one listed before, then the three differences
+   (numbers in 7-bit groups, lowest first). This goes behind the band's first byte when that has 16 added to it.
+   It pays where pixels go through the pixel model, so the packer takes the route only if at most one pixel has to be
+   listed for every 256 that do not repeat (see prows_repeats), and not at all for a band that is nearly all repeats. */
+#define YC_G(cb, cr) ((YC_GB[cb] + YC_GR[cr]) >> 16)
+FINL int clamp255(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+/* (Y, Cb, Cr) to the pixel; gd: the changes to the green table, or NULL. */
+FINL void ycc_rgb(const u8 *s, const i8 *gd, u8 *o)
+{
+  const int y = s[0], cb = s[1], cr = s[2];
+  o[0] = (u8)clamp255(y + YC_RR[cr]); o[1] = (u8)clamp255(y + YC_G(cb, cr) + (gd ? gd[cb << 8 | cr] : 0)); o[2] = (u8)clamp255(y + YC_BB[cb]);
+}
+/* The (Y, Cb, Cr) that gives the pixel: 1 if there is one (in o). If not, 0; near (if given) is then set to Cb * 256 + Cr
+   and the sign of the change, in bit 16 for minus, when a green table one off at that place would give the pixel, else
+   to -1. */
+static int ycc_find(const int R, const int G, const int B, const i8 *gd, u8 *o, int *near)
+{
+  const int cr0 = ((32768 * R - 27439 * G - 5329 * B + 32768) >> 16) + 128;
+  if (near) *near = -1;
+  if (R > 0 && R < 255 && G > 0 && G < 255 && B > 0 && B < 255) {       /* nothing was clipped: red and blue give Y and Cb for each Cr tried */
+    for (int k = 0; k < 5; k++) {
+      const int cr = cr0 + ((k + 1) >> 1) * (k & 1 ? -1 : 1);
+      if ((unsigned)cr > 255) continue;
+      const int y = R - YC_RR[cr], v = B - y + 256;
+      if ((unsigned)y > 255 || (unsigned)v > 511) continue;
+      const int cb = YC_IB[v];
+      if (cb < 0) continue;
+      const int dg = G - (y + YC_G(cb, cr) + (gd ? gd[cb << 8 | cr] : 0));
+      if (!dg) { o[0] = (u8)y; o[1] = (u8)cb; o[2] = (u8)cr; return 1; }
+      if (near && *near < 0 && (dg == 1 || dg == -1)) *near = (cb << 8 | cr) | (dg < 0 ? 1 << 16 : 0);
+    }
+    return 0;
+  }
+  /* clipped somewhere: any Y between the bounds the three bytes set will do; look around the Cb and Cr of the usual formula */
+  const int cb0 = ((-11059 * R - 21709 * G + 32768 * B + 32768) >> 16) + 128, y0 = (19595 * R + 38470 * G + 7471 * B + 32768) >> 16;
+  for (int r = 0; r <= 12; r++)
+    for (int dcb = -r; dcb <= r; dcb++) {
+      const int cb = cb0 + dcb, edge = dcb == -r || dcb == r;
+      if ((unsigned)cb > 255) continue;
+      for (int dcr = -r; dcr <= r; dcr += edge ? 1 : (r ? 2 * r : 1)) {
+        const int cr = cr0 + dcr;
+        if ((unsigned)cr > 255) continue;
+        const int ov[3] = { YC_RR[cr], YC_G(cb, cr) + (gd ? gd[cb << 8 | cr] : 0), YC_BB[cb] }, pv[3] = { R, G, B };
+        int lo = 0, hi = 255;
+        for (int k = 0; k < 3; k++) {
+          const int t = pv[k] - ov[k];
+          if (pv[k] == 0) { if (t < hi) hi = t; }
+          else if (pv[k] == 255) { if (t > lo) lo = t; }
+          else { if (t > lo) lo = t; if (t < hi) hi = t; }
+        }
+        if (lo <= hi) { o[0] = (u8)(y0 < lo ? lo : (y0 > hi ? hi : y0)); o[1] = (u8)cb; o[2] = (u8)cr; return 1; }
+      }
+    }
+  return 0;
+}
+/* Where the JPEG's blocks begin: the column and the row, of eight, across whose left and upper edge brightness jumps most.
+   U holds (Y, Cb, Cr) already. Column + 8 * row. */
+static int ycc_grid(const Png *g, const u8 *U, u32 y0, u32 y1)
+{
+  const int bpp = g->bpp; const size_t stride = (size_t)g->w * (size_t)bpp + 1, w = g->w;
+  u64 dx[8], dy[8], nx[8], ny[8]; int ox = 0, oy = 0;
+  memset(dx, 0, sizeof dx); memset(dy, 0, sizeof dy); memset(nx, 0, sizeof nx); memset(ny, 0, sizeof ny);
+  for (u32 y = y0; y < y1; y++) {
+    const u8 *r = U + (size_t)y * stride + 1;
+    for (size_t x = 1; x < w; x++) { dx[x & 7] += (u32)iabs(r[x * (size_t)bpp] - r[(x - 1) * (size_t)bpp]); nx[x & 7]++; }
+    if (y > y0) { const u8 *ra = r - stride; for (size_t x = 0; x < w; x++) { dy[y & 7] += (u32)iabs(r[x * (size_t)bpp] - ra[x * (size_t)bpp]); ny[y & 7]++; } }
+  }
+  for (int k = 0; k < 8; k++) { dx[k] = nx[k] ? dx[k] * 256 / nx[k] : 0; dy[k] = ny[k] ? dy[k] * 256 / ny[k] : 0; }      /* the mean jump, in 256ths */
+  for (int k = 1; k < 8; k++) { if (dx[k] > dx[ox]) ox = k; if (dy[k] > dy[oy]) oy = k; }
+  return ox + 8 * oy;
+}
+int imgpack_debug_png_ycc = -1;           /* test hook: 0 keeps the packer from coding bands as (Y, Cb, Cr) */
+
+/* Packing: if nearly all of the band's pixels are outputs of the conversion, they become (Y, Cb, Cr) in place; keep
+   gets the band's bytes as they were, to be put back once the band is coded, and hdr the lists for the unpacker.
+   maxlist: how many pixels may be listed. 1 done, 0 not such a band (nothing changed), -1 out of memory. */
+static int ycc_enc(const Png *g, u8 *U, u32 y0, u32 y1, u8 **keep, Buf *hdr, size_t maxlist)
+{
+  if (g->depth != 8 || (g->ctype != 2 && g->ctype != 6) || g->interlace || imgpack_debug_png_ycc == 0) return 0;
+  const int bpp = g->bpp; const size_t stride = (size_t)g->w * (size_t)bpp + 1, w = g->w;
+  const u32 rows = y1 - y0; const size_t npix = (size_t)rows * w;
+  u8 *band = U + (size_t)y0 * stride, o[3];
+  if (!npix) return 0;
+  {                                               /* a quick look first: a picture that never was a JPEG fails on most pixels */
+    const size_t step = npix / 2048 + 1; size_t tried = 0, off = 0;
+    for (size_t i = 0; i < npix; i += step) {
+      const u8 *px = band + (i / w) * stride + 1 + (i % w) * (size_t)bpp;
+      tried++; off += !ycc_find(px[0], px[1], px[2], NULL, o, NULL);
+    }
+    if (off * 8 > tried) return 0;
+  }
+  u8 *copy = (u8 *)malloc((size_t)rows * stride), *cell = (u8 *)calloc(65536, 1); i8 *gd = (i8 *)calloc(65536, 1);
+  Buf left = { 0, 0, 0, 0 };                      /* the pixels that did not fit at first: their numbers, four bytes each */
+  int ok = copy && cell && gd, rc = 0;
+  size_t nleft = 0;
+  if (ok) {
+    memcpy(copy, band, (size_t)rows * stride);
+    for (size_t i = 0; i < npix && ok; i++) {
+      u8 *px = band + (i / w) * stride + 1 + (i % w) * (size_t)bpp; int near;
+      if (ycc_find(px[0], px[1], px[2], NULL, o, &near)) { cell[o[1] << 8 | o[2]] |= 1; px[0] = o[0]; px[1] = o[1]; px[2] = o[2]; }
+      else {
+        if (near >= 0) cell[near & 0xFFFF] |= near >> 16 ? 4 : 2;
+        buf_u32(&left, (u32)i);
+        if (++nleft > npix / 16 + 16) ok = 0;     /* not a decoded JPEG after all */
+      }
+    }
+    if (left.fail) { ok = 0; rc = -1; }
+  } else rc = -1;
+  if (ok) {
+    Buf ex = { 0, 0, 0, 0 }; u32 nch = 0, nex = 0; size_t last = (size_t)-1;
+    buf_put(hdr, 0); buf_put(hdr, 0);             /* the green table's changes: places no pixel fits as it is, and that pixels fit if it is one off, all the same way */
+    for (int c = 0; c < 65536 && nch < 255; c++) if (cell[c] == 2 || cell[c] == 4) {
+      gd[c] = cell[c] == 2 ? 1 : -1; nch++;
+      buf_put(hdr, (u8)(c >> 8)); buf_put(hdr, (u8)c); buf_put(hdr, (u8)gd[c]);
+    }
+    for (size_t k = 0; k < nleft; k++) {
+      const size_t i = rd_u32(left.d + 4 * k);
+      const u8 *src = copy + (i / w) * stride + 1 + (i % w) * (size_t)bpp; u8 *px = band + (i / w) * stride + 1 + (i % w) * (size_t)bpp;
+      if (ycc_find(src[0], src[1], src[2], gd, o, NULL)) { px[0] = o[0]; px[1] = o[1]; px[2] = o[2]; continue; }
+      /* listed: the triple of the usual formula, and what its pixel lacks */
+      const int R = src[0], G = src[1], B = src[2]; u8 back[3];
+      px[0] = (u8)((19595 * R + 38470 * G + 7471 * B + 32768) >> 16);
+      px[1] = (u8)clamp255(((-11059 * R - 21709 * G + 32768 * B + 32768) >> 16) + 128);
+      px[2] = (u8)clamp255(((32768 * R - 27439 * G - 5329 * B + 32768) >> 16) + 128);
+      ycc_rgb(px, gd, back);
+      buf_var(&ex, (u32)(i - last - 1)); last = i; nex++;
+      for (int c = 0; c < 3; c++) buf_put(&ex, (u8)(src[c] - back[c]));
+    }
+    if ((size_t)nex > maxlist) ok = 0;            /* too many to list */
+    else {
+      buf_var(hdr, nex); buf_write(hdr, ex.d, ex.n);
+      if (hdr->fail || ex.fail) { ok = 0; rc = -1; } else { hdr->d[0] = (u8)ycc_grid(g, U, y0, y1); hdr->d[1] = (u8)nch; }
+    }
+    free(ex.d);
+  }
+  if (ok) { *keep = copy; rc = 1; }
+  else { if (copy) memcpy(band, copy, (size_t)rows * stride); free(copy); free(hdr->d); memset(hdr, 0, sizeof *hdr); }
+  free(cell); free(gd); free(left.d);
+  return rc;
+}
+/* Unpacking: the length of the lists at in (0 if they are damaged). */
+static size_t ycc_lists(const u8 *in, size_t il)
+{
+  const u8 *p = in, *end = in + il; u32 nex, gap;
+  if (il < 2 || in[0] > 63 || (size_t)in[1] * 3 > il - 2) return 0;
+  p += 2 + (size_t)in[1] * 3;
+  if (!rd_var(&p, end, &nex)) return 0;
+  for (u32 k = 0; k < nex; k++) { if (!rd_var(&p, end, &gap) || (size_t)(end - p) < 3) return 0; p += 3; }
+  return (size_t)(p - in);
+}
+/* Unpacking: the band's (Y, Cb, Cr) back to pixels, by the lists at in (which ycc_lists has checked). A BAND_ state. */
+static int ycc_dec(const Png *g, u8 *U, u32 y0, u32 y1, const u8 *in, size_t il)
+{
+  const int bpp = g->bpp; const size_t stride = (size_t)g->w * (size_t)bpp + 1, w = g->w, npix = (size_t)(y1 - y0) * w;
+  u8 *band = U + (size_t)y0 * stride; const u8 *p = in + 2, *end = in + il;
+  i8 *gd = NULL;
+  if (in[1]) {
+    gd = (i8 *)calloc(65536, 1);
+    if (!gd) return BAND_NOMEM;
+    for (int k = 0; k < in[1]; k++, p += 3) gd[p[0] << 8 | p[1]] = (i8)p[2];
+  }
+  for (u32 y = y0; y < y1; y++) {
+    u8 *px = U + (size_t)y * stride + 1;
+    for (size_t x = 0; x < w; x++, px += bpp) ycc_rgb(px, gd, px);
+  }
+  free(gd);
+  u32 nex = 0, gap = 0; size_t i = (size_t)-1;
+  rd_var(&p, end, &nex);
+  for (u32 k = 0; k < nex; k++) {
+    rd_var(&p, end, &gap);
+    i += (size_t)gap + 1;
+    if (i >= npix) return BAND_BAD;
+    u8 *px = band + (i / w) * stride + 1 + (i % w) * (size_t)bpp;
+    for (int c = 0; c < 3; c++) px[c] = (u8)(px[c] + p[c]);
+    p += 3;
+  }
+  return BAND_OK;
+}
+
 /* ---------- PNG, mode A: all pixels, in bands of rows that are coded independently ---------- */
 typedef struct { const Png *g; u8 *U; int level, old; } PJob;      /* old: unpacking a file of the earlier PNG coding, whose bands have no first byte and are all plain */
 typedef struct {
   const PJob *job; int enc, state;
   u32 y0, y1;                                     /* rows; an interlaced image is one band holding every pass */
   const u8 *in; size_t il;
+  int ycc; size_t hl; Buf hdr;                    /* the band's pixels are (Y, Cb, Cr): 0, or 1 + where the JPEG's blocks begin; unpacking, the length of the lists behind the first byte; packing, the lists */
   Coder z;
 } PBand;
 
@@ -3269,12 +3527,12 @@ FINL void pband_code(PBand *b, const int enc, const int flat, u32 y0, u32 y1, u3
 {
   const Png *g = b->job->g; Coder *z = &b->z; PX px; PFlat fl; FS f; u32 cnt = 0;
   px.rowmem = NULL; fl.kmem = NULL; fl.head = NULL; fl.prev = NULL;
-  const size_t skip = enc || b->job->old ? 0 : 1;
-  if (!pcoder_init(z, enc, b->in + skip, enc ? 0 : b->il - skip, flat || g->ctype == 3 || g->depth < 8) || !px_init(&px, g, z, b->job->U, b->job->old) || (flat && !flat_init(&fl, g, enc))) {
+  const size_t skip = enc || b->job->old ? 0 : 1 + b->hl;
+  if (!pcoder_init(z, enc, b->in + skip, enc ? 0 : b->il - skip, flat || g->ctype == 3 || g->depth < 8) || !px_init(&px, g, z, b->job->U, b->job->old, b->ycc, 0) || (flat && !flat_init(&fl, g, enc))) {
     pcoder_free(z); free(px.rowmem); if (flat) flat_free(&fl);
     b->state = BAND_NOMEM; return;
   }
-  if (enc) buf_put(&z->out, (u8)flat);
+  if (enc) { buf_put(&z->out, (u8)(flat | (b->ycc ? 16 : 0))); buf_write(&z->out, b->hdr.d, b->hdr.n); }
   pfs_open(&f, z, enc);
   if (!g->interlace) {
     const size_t rb = (size_t)(((u64)g->w * (u64)g->chans * (u64)g->depth + 7) / 8), npx = rb / (size_t)g->bpp;
@@ -3407,7 +3665,152 @@ static void px_byte_max(PX *p, Coder *z, const size_t x, const int ch, const u32
   r = (i8)(u8)(U[q] - P);
   p->ec[x] = PRC[iabs(r)]; p->rc[x] = (i8)r; p->m[ch] = (i16)(U[q] - Ps);
 }
-static int prow_max(PX *p, Coder *z)
+/* ---------- PNG, max level: the second model ----------
+   As the first (above), with two changes. The miss is measured from a fitted linear prediction (see pfit_learn) in
+   place of the median one: a prediction whose weights are the least-squares fit to all that the band has shown so far
+   lies closer to the byte, on average, than one that follows only the last few pixels. The median prediction and the
+   adaptive linear one stay, as contexts: how far each lies from the fitted one. And the sixteen contexts are chosen
+   anew, since some of the first model's say little once the miss is measured this way: among the new ones are a finer
+   measure of how large the misses around were, and which of six neighbours lie above the prediction. */
+static void px_byte_max2(PX *p, Coder *z, const size_t x, const int ch, const u32 col)
+{
+  if (p->direct) { px_byte_max(p, z, x, ch, col); return; }
+  u8 *U = p->U; const size_t q = p->pos0 + x; const int bpp = p->bpp, up = p->up, hasa = x > (size_t)bpp, enc = z->enc;
+  const int hasd = up && x + (size_t)bpp <= p->rb;
+  u32 hb[NI], h[NI];
+  const int st = (int)p->stride;
+  const int a = hasa ? U[q - bpp] : -1, b = up ? U[q - st] : -1, c = up && hasa ? U[q - st - bpp] : -1;
+  const int d = hasd ? U[q - st + bpp] : b;
+  int Pm, en = 0;
+  if (a < 0) Pm = b < 0 ? 0 : b;
+  else if (b < 0) Pm = a;
+  else { const int mx = a > b ? a : b, mn = a < b ? a : b; Pm = c >= mx ? mn : (c <= mn ? mx : a + b - c); }
+  const int Ps = Pm, s = p->src[ch];
+  if (s >= 0) { Pm += p->m[s]; Pm = Pm < 0 ? 0 : (Pm > 255 ? 255 : Pm); }
+  if (b >= 0) { en = iabs(b - d); if (c >= 0) en += iabs(a - c) + iabs(b - c); }
+  const int e8 = PE8[en];
+  const int ea = hasa ? p->ec[x - bpp] : 0, eb = up ? p->ep[x] : 0;
+  const int rw = hasa ? p->rc[x - bpp] : 0, rn = up ? p->rp[x] : 0, rnw = up && hasa ? p->rp[x - bpp] : 0, rne = hasd ? p->rp[x + bpp] : 0;
+  const int rww = x > 2 * (size_t)bpp ? p->rc[x - 2 * bpp] : 0;
+  const int rv = s >= 0 ? p->rc[x - ch + s] : 0, ev = s >= 0 ? p->ec[x - ch + s] : 0;
+  const int s2 = s >= 0 ? p->src[s] : -1, rv2 = s2 >= 0 ? p->rc[x - ch + s2] : 0;
+  /* the adaptive linear prediction */
+  PLin *lin = &p->lin[ch];
+  const int L = plin_predict(p, lin, x, ch);
+  /* the fitted prediction: what the miss is measured from */
+  /* A decoded JPEG (see "pictures that were JPEGs") is made of 8 x 8 blocks of brightness, and its colour planes were
+     doubled in size: brightness behaves differently in a block's first column and first row, and a colour value depends on
+     which of the four places of its 2 x 2 group it has. Each such class has its own fit and its own contexts. */
+  int jc = 0;
+  if (p->ycc && ch < 3) {
+    const u32 gc = col + 8 - (u32)p->gx, gr = p->row + 8 - (u32)p->gy;
+    jc = ch ? (int)(gc & 1) + 2 * (int)(gr & 1) : ((gc & 7) == 0) + 2 * ((gr & 7) == 0);
+  }
+  PFit *ft = &p->fit[jc ? 3 + 3 * ch + jc : ch];        /* 0..3 the bytes of the pixel, 4..12 the other classes of the three planes */
+  int F, Fit;
+  {
+    const int bA = hasa ? U[q - bpp] : (up ? U[q - st] : 0);
+    const int hasaa = x > 2 * (size_t)bpp, hasaaa = x > 3 * (size_t)bpp, hase = x + (size_t)bpp <= p->rb, hasee = x + 2 * (size_t)bpp <= p->rb, up2 = p->up2;
+    int n = 10; i32 *X = ft->x;
+    X[0] = (up ? U[q - st] : bA) - bA;                                  /* above, above-left, above-right */
+    X[1] = (up && hasa ? U[q - st - bpp] : bA) - bA;
+    X[2] = (up && hase ? U[q - st + bpp] : bA) - bA;
+    X[3] = (hasaa ? U[q - 2 * bpp] : bA) - bA;                          /* two to the left, two above */
+    X[4] = (up2 ? U[q - 2 * st] : bA) - bA;
+    X[5] = (up && hasee ? U[q - st + 2 * bpp] : bA) - bA;               /* above and two to either side */
+    X[6] = (up && hasaa ? U[q - st - 2 * bpp] : bA) - bA;
+    X[7] = (up2 && hase ? U[q - 2 * st + bpp] : bA) - bA;               /* two above and one to either side */
+    X[8] = (up2 && hasa ? U[q - 2 * st - bpp] : bA) - bA;
+    X[9] = (hasaaa ? U[q - 3 * bpp] : bA) - bA;                         /* three to the left */
+    for (int k = s, m = 0; k >= 0 && m < 2; k = p->src[k], m++) {       /* the byte leaned on, and the one that leans on */
+      const int o = k - ch;
+      const int ca = hasa ? U[q - bpp + o] : (up ? U[q - st + o] : 0);
+      X[n++] = U[q + o] - ca; X[n++] = (up ? U[q - st + o] : ca) - ca; X[n++] = (up && hasa ? U[q - st - bpp + o] : ca) - ca; X[n++] = (hasd ? U[q - st + bpp + o] : (up ? U[q - st + o] : ca)) - ca;
+      X[n++] = (x > 2 * (size_t)bpp ? U[q - 2 * bpp + o] : ca) - ca;
+    }
+    if (!ft->n) {                                 /* first use: start from the plane through three neighbours, or the step of the byte before */
+      ft->n = n;
+      if (s >= 0) ft->w0[10] = 65536; else { ft->w0[0] = 65536; ft->w0[1] = -65536; }
+      for (int i = 0; i < n; i++) ft->w[i] = ft->w0[i];
+    }
+    ft->base = bA;
+    Fit = pfit_predict(ft);
+  }
+  /* what the miss is measured from: the fitted prediction, unless the median one has been twice as close on the bytes around */
+  const int sm = 2 * (hasa ? p->am[x - bpp] : 0) + (up ? 2 * p->amp[x] : 0) + (up && hasa ? p->amp[x - bpp] : 0) + (hasd ? p->amp[x + bpp] : 0);
+  const int sf = 2 * (hasa ? p->af[x - bpp] : 0) + (up ? 2 * p->afp[x] : 0) + (up && hasa ? p->afp[x - bpp] : 0) + (hasd ? p->afp[x + bpp] : 0);
+  const int usem = 2 * sm < sf;
+  F = usem ? Pm : Fit;
+  const int Oth = usem ? Fit : Pm;
+  /* other predictions, as distances from the one used */
+  const int A = a < 0 ? F : a, B = b < 0 ? F : b, C = c < 0 ? (a < 0 ? B : A) : c, D = b < 0 ? F : d;
+  const int aa = x > 2 * (size_t)bpp ? U[q - 2 * bpp] : A, bb = p->up2 ? U[q - 2 * st] : B;
+  const int dA = A - F, dB = B - F, dPl = A + B - C - F, dNE = D - F, dG = 2 * A - aa - F, dV = 2 * B - bb - F;
+  const int dM = Oth - F, dL = L - F;
+  int altW = 0, altN = 0, altNW = 0, altNE = 0;
+  if (s >= 0) {                                   /* a neighbour plus the step the byte before took from its own neighbour there */
+    const int cx = U[q - ch + s];
+    if (hasa) altW = a + cx - U[q - bpp - ch + s] - F;
+    if (up) altN = b + cx - U[q - st - ch + s] - F;
+    if (up && hasa) altNW = c + cx - U[q - st - bpp - ch + s] - F;
+    if (hasd) altNE = d + cx - U[q - st + bpp - ch + s] - F;
+  }
+  const int ql = pq(dL), qm = pq(dM);
+  const u32 cc = (u32)(ch + 8 * jc);
+  const u32 gcol = p->ycc ? col + 8 - (u32)p->gx : col, grow = p->ycc ? p->row + 8 - (u32)p->gy : p->row;
+  const int u1 = 2 * iabs(rw) + 2 * iabs(rn) + iabs(rnw) + iabs(rne);       /* how large the misses around were */
+  hb[0] = H4(100, cc, (u32)ea, (u32)eb, 0);
+  hb[1] = H4(101, cc, (u32)PEQ[u1 > 767 ? 767 : u1], (u32)pq(rw + rn), 0);
+  hb[2] = H4(102, cc, (u32)pq(rv), (u32)pq(rw), (u32)pq(rn));
+  hb[3] = H4(103, cc, (u32)pq(dA), (u32)pq(dB), 0);
+  hb[4] = H4(104, cc, (u32)pq(dPl), (u32)pq(dNE), 0);
+  hb[5] = s >= 0 ? H4(105, cc, (u32)pq(altW), (u32)pq(altN), 0) : H4(105, cc, (u32)pq(dG), (u32)pq(dV), 16);
+  hb[6] = H4(106, cc, (u32)ql, (u32)pq(rv), (u32)pq(rw + rn));
+  hb[7] = s >= 0 ? H4(107, cc, (u32)ql, (u32)pq(altW), (u32)pq(altN)) : H4(107, cc, (u32)ql, (u32)pq(dA), (u32)pq(dB));
+  hb[8] = H4(108, cc, (u32)pq(rv), (u32)ev, (u32)pq(rv2));
+  hb[9] = H4(109, cc, (u32)((a > F) + 2 * (b > F) + 4 * (c > F) + 8 * (d > F) + 16 * (aa > F) + 32 * (bb > F)), (u32)(e8 >> 1), 0);      /* which neighbours lie above the prediction */
+  hb[10] = s >= 0 ? H4(110, cc, (u32)pq(altNW), (u32)pq(altNE), (u32)imin(ev, 3)) : H4(110, cc, (u32)pq(dG), (u32)pq(dV), (u32)imin(ev, 3));
+  hb[11] = H4(111, cc, (u32)pq(rnw), (u32)pq(rne), (u32)pq(rww));
+  hb[12] = H4(112, cc, (u32)pq(A - B), (u32)pq(B - C), (u32)pq(D - B));
+  hb[13] = H4(113, cc, (u32)(F >> 3), (u32)e8, 0);
+  hb[14] = H4(114, cc, (gcol & 7) == 0, (grow & 7) == 0, (u32)e8);
+  hb[15] = H4(115, cc, (u32)qm, (u32)pq(rv), (u32)pq(rw + rn));
+  const int chs = ch < 8 ? ch : 7, s2c = usem * 1024 + chs * 16 + imin(ea, 3) * 4 + imin(eb, 3), ac = chs * 16 + imin(ev, 15);
+  int r = 0, am = 0, neg = 0;
+  if (enc) { r = (i8)(u8)(U[q] - F); am = iabs(r); }
+#define PXD(dd, y, sl, cat) (pxh16(h, hb, 16, (dd)), code(z, (y), h, 16, (sl) * 64 + chs * 8 + e8, (sl) * 128 + s2c, (sl) * 128 + ac, (cat)))
+  if (PXD(0u, am != 0, 0, 0)) {
+    neg = PXD(1u, r < 0, 1, 1);
+    const int eam = bitlen((u32)am);
+    int e = 1, mv = 1;
+    for (; e < 8; e++) if (!PXD(1u + (u32)e, eam > e, 1 + imin(e, 5), 2)) break;
+    for (int bp = e - 2; bp >= 0; bp--) {         /* the bits below the leading one */
+      int pre = mv;
+      while (pre >= 8) pre >>= 1;
+      /* where two other predictions sit relative to this bit's threshold, on the miss's side of the prediction */
+      const int o1 = s >= 0 ? altW : dA, o2 = s >= 0 ? altN : dB;
+      const int t1 = neg ? -o1 : o1, t2 = neg ? -o2 : o2, thr = (mv << (bp + 1)) + (1 << bp);
+      int q1 = ((t1 - thr) * 4) >> bp, q2 = ((t2 - thr) * 4) >> bp;
+      q1 = q1 > 8 ? 8 : (q1 < -8 ? -8 : q1); q2 = q2 > 8 ? 8 : (q2 < -8 ? -8 : q2);
+      h[0] = H4(120, cc, (u32)(e * 16 + bp), (u32)pre, 0);
+      h[1] = H4(121, cc, (u32)(e * 16 + bp), (u32)pre, (u32)e8);
+      h[2] = H4(122, cc, (u32)(e * 16 + bp), (u32)pre, (u32)(neg + 2 * imin(ev, 7)));
+      h[3] = H4(123, cc, (u32)(e * 16 + bp), (u32)pre, (u32)(imin(ea, 7) * 8 + imin(eb, 7)));
+      h[4] = H4(124, cc, (u32)imin(bp, 5), (u32)(q1 + 8), (u32)imin(e, 6));
+      h[5] = H4(125, cc, (u32)imin(bp, 5), (u32)(q2 + 8), (u32)imin(e, 6));
+      h[6] = H4(126, cc, (u32)imin(bp, 5), (u32)(q1 + 8), (u32)(q2 + 8));
+      mv = mv * 2 + code(z, (am >> bp) & 1, h, 7, 448 + e * 8 + imin(bp, 7), 896 + e * 8 + imin(bp, 7), 896 + e * 8 + imin(bp, 7), 3);
+    }
+    if (!enc) U[q] = (u8)(F + (neg ? -mv : mv));
+  } else if (!enc) U[q] = (u8)F;
+#undef PXD
+  plin_learn(p, lin, x, ch, U[q]);
+  pfit_learn(ft, (int)U[q] - ft->base);
+  p->am[x] = (u8)iabs((int)U[q] - Pm); p->af[x] = (u8)iabs((int)U[q] - Fit);
+  r = (i8)(u8)(U[q] - F);
+  p->ec[x] = PRC[iabs(r)]; p->rc[x] = (i8)r; p->m[ch] = (i16)(U[q] - Ps);
+}
+static int prow_max(PX *p, Coder *z, const int second)
 {
   u8 *U = p->U; const int bpp = p->bpp, enc = z->enc; u32 h[NI];
   const u32 pf = p->up ? U[p->pos0 - p->stride] : 5;
@@ -3419,22 +3822,23 @@ static int prow_max(PX *p, Coder *z)
   if (!enc) { if (v - 8 > 4) { z->bad = 1; return 0; } U[p->pos0] = (u8)(v - 8); }
   u32 col = 0;
   for (size_t x = 1; x <= p->rb; x += (size_t)bpp, col++)
-    for (int ch = 0; ch < bpp; ch++) px_byte_max(p, z, x + (size_t)ch, ch, col);
+    for (int ch = 0; ch < bpp; ch++) { if (second) px_byte_max2(p, z, x + (size_t)ch, ch, col); else px_byte_max(p, z, x + (size_t)ch, ch, col); }
   return 1;
 }
-static NOINL void pband_code_max(PBand *b, const int enc, u32 y0, u32 y1)
+static NOINL void pband_code_max(PBand *b, const int enc, const int second, u32 y0, u32 y1)
 {
   const Png *g = b->job->g; Coder *z = &b->z; PX px;
   px.rowmem = NULL;
-  int ok = coder_init_n(z, IMGPACK_MAX, enc, b->in + (enc ? 0 : 1), enc ? 0 : b->il - 1, 16, 12) && px_init(&px, g, z, b->job->U, 0);
+  const size_t skip = enc ? 0 : 1 + b->hl;
+  int ok = coder_init_n(z, IMGPACK_MAX, enc, b->in + skip, enc ? 0 : b->il - skip, 16, 12) && px_init(&px, g, z, b->job->U, 0, b->ycc, second);
   if (ok) {
-    if (enc) buf_put(&z->out, 2);
+    if (enc) { buf_put(&z->out, (u8)((second ? 3 : 2) | (b->ycc ? 16 : 0))); buf_write(&z->out, b->hdr.d, b->hdr.n); }
     if (!g->interlace) {
       const size_t rb = (size_t)(((u64)g->w * (u64)g->chans * (u64)g->depth + 7) / 8);
-      for (u32 y = y0; y < y1 && !z->bad; y++) { px_row_begin(&px, (size_t)y * (rb + 1), rb, y > y0, y > y0 + 1, y); prow_max(&px, z); }
+      for (u32 y = y0; y < y1 && !z->bad; y++) { px_row_begin(&px, (size_t)y * (rb + 1), rb, y > y0, y > y0 + 1, y); prow_max(&px, z, second); }
     } else {
       PRow r;
-      for (int more = prow_first(g, &r); more && !z->bad; more = prow_next(g, &r)) { px_row_begin(&px, r.pos, r.rb, r.y > 0, r.y > 1, r.y); prow_max(&px, z); }
+      for (int more = prow_first(g, &r); more && !z->bad; more = prow_next(g, &r)) { px_row_begin(&px, r.pos, r.rb, r.y > 0, r.y > 1, r.y); prow_max(&px, z, second); }
     }
     if (enc) for (int i = 0; i < 4; i++) { buf_put(&z->out, (u8)(z->x1 >> 24)); z->x1 <<= 8; }
   }
@@ -3445,14 +3849,33 @@ static NOINL void pband_code_max(PBand *b, const int enc, u32 y0, u32 y1)
 
 int imgpack_debug_png_flat = -1;          /* test hook: 0 or 1 makes the packer code every band plainly or as a drawing */
 
-/* Max level, packing: the band has been coded the fast way; code it bit by bit as well and keep the smaller result. */
-static void pband_max_or(PBand *b)
+/* Max level, packing a band in which much repeats: it has been coded already; code it bit by bit as well, with each of
+   the two models from the one given on (the first does better on flat colour and sharp edges), and keep the smallest
+   result. */
+static void pband_max_or(PBand *b, const int from)
 {
-  Buf first = b->z.out;
-  memset(&b->z.out, 0, sizeof(Buf));
-  pband_code_max(b, 1, b->y0, b->y1);
-  if (b->state != BAND_OK || b->z.out.n >= first.n) { free(b->z.out.d); b->z.out = first; b->state = BAND_OK; }
-  else free(first.d);
+#ifdef IMGPACK_STATS
+  double cost[NCAT]; unsigned cnt[NCAT];
+  memset(cost, 0, sizeof cost); memset(cnt, 0, sizeof cnt);
+#endif
+#ifdef IMGPACK_STATS
+  memcpy(cost, b->z.cost, sizeof cost); memcpy(cnt, b->z.cnt, sizeof cnt);
+#endif
+  for (int second = from; second < 2; second++) {
+    Buf first = b->z.out;
+    memset(&b->z.out, 0, sizeof(Buf));
+    pband_code_max(b, 1, second, b->y0, b->y1);
+    if (b->state != BAND_OK || b->z.out.n >= first.n) { free(b->z.out.d); b->z.out = first; b->state = BAND_OK; }
+    else {
+      free(first.d);
+#ifdef IMGPACK_STATS
+      memcpy(cost, b->z.cost, sizeof cost); memcpy(cnt, b->z.cnt, sizeof cnt);
+#endif
+    }
+  }
+#ifdef IMGPACK_STATS
+  memcpy(b->z.cost, cost, sizeof cost); memcpy(b->z.cnt, cnt, sizeof cnt);      /* of the coder whose result was kept */
+#endif
 }
 
 /* How much of a block of rows repeats, judged on nt stripes of tn rows that start at the rows ts (on all of its rows if
@@ -3507,24 +3930,31 @@ static void prows_repeats(const u8 *U, size_t pos, size_t rb, u32 rows, int bpp,
   *rep += found < n ? found : n; *tot += n;
 }
 
-/* Packing a band. Where few pixels repeat it is a photograph and is coded plainly. Otherwise both ways are tried, on three
-   stripes of rows if the band is large, and the band is coded the way that came out smaller. */
-static void pband_enc(PBand *b)
+/* Packing a band. Where few pixels repeat it is a photograph and is coded plainly (at the max level bit by bit, with the
+   second model). Otherwise the plain way and the drawing are tried, on three stripes of rows if the band is large, and
+   the band is coded the way that came out smaller; the max level then codes it bit by bit as well, with each of its two
+   models, and keeps the smallest of the three. */
+#define PTRIAL_ROWS 24                        /* rows in a stripe that a trial codes */
+/* How much of the band repeats: rep of tot pixels looked at; and the stripes of rows a trial would use (small: the band is
+   too small for stripes, a trial codes all of it). */
+static void pband_repeats(const PBand *b, u64 *rep, u64 *tot, u32 *ts, int *small)
 {
-  const Png *g = b->job->g; int flat = imgpack_debug_png_flat;
+  const Png *g = b->job->g; const u32 rows = b->y1 - b->y0, sr = PTRIAL_ROWS;
+  const size_t rb = (size_t)(((u64)g->w * (u64)g->chans * (u64)g->depth + 7) / 8);
+  *small = g->interlace || rows <= 4 * sr; *rep = *tot = 0;
+  for (int k = 0; k < 3; k++) ts[k] = *small ? 0 : (u32)((u64)(rows - sr) * (u32)k / 2);
+  if (g->interlace) {
+    PRow r;
+    for (int more = prow_first(g, &r); more; more = prow_next(g, &r)) if (r.y == 0) prows_repeats(b->job->U, r.pos, r.rb, r.ph, g->bpp, NULL, 0, 0, rep, tot);
+  } else prows_repeats(b->job->U, (size_t)b->y0 * (rb + 1), rb, rows, g->bpp, ts, *small ? 0 : 3, sr, rep, tot);
+}
+static void pband_enc_how(PBand *b, const u64 rep, const u64 tot, const u32 *ts, const int small)
+{
+  int flat = imgpack_debug_png_flat, photo = 0;
   if (flat < 0) {
-    const u32 rows = b->y1 - b->y0, sr = 24;
-    const size_t rb = (size_t)(((u64)g->w * (u64)g->chans * (u64)g->depth + 7) / 8);
-    const int small = g->interlace || rows <= 4 * sr;
-    u64 rep = 0, tot = 0;
+    const u32 sr = PTRIAL_ROWS;
     size_t sp = 0, sf = 0;
-    u32 ts[3];
-    for (int k = 0; k < 3; k++) ts[k] = small ? 0 : (u32)((u64)(rows - sr) * (u32)k / 2);
-    if (g->interlace) {
-      PRow r;
-      for (int more = prow_first(g, &r); more; more = prow_next(g, &r)) if (r.y == 0) prows_repeats(b->job->U, r.pos, r.rb, r.ph, g->bpp, NULL, 0, 0, &rep, &tot);
-    } else prows_repeats(b->job->U, (size_t)b->y0 * (rb + 1), rb, rows, g->bpp, ts, small ? 0 : 3, sr, &rep, &tot);
-    if (tot >= 1024 && rep * 5 < tot * 2) flat = 0;
+    if (tot >= 1024 && rep * 5 < tot * 2) { flat = 0; photo = 1; }
     else if (small) {                             /* the trial is the real thing */
       pband_enc_plain(b, b->y0, b->y1);
       if (b->state != BAND_OK) return;
@@ -3532,7 +3962,7 @@ static void pband_enc(PBand *b)
       pband_enc_flat(b, b->y0, b->y1, b->y0);
       if (b->state != BAND_OK || b->z.out.n >= plain.n) { free(b->z.out.d); b->z.out = plain; b->state = BAND_OK; }
       else free(plain.d);
-      if (b->job->level == IMGPACK_MAX) pband_max_or(b);
+      if (b->job->level == IMGPACK_MAX) pband_max_or(b, 0);
       return;
     } else {
       for (int k = 0; k < 3; k++) {
@@ -3545,17 +3975,43 @@ static void pband_enc(PBand *b)
       flat = sf < sp;
     }
   }
-  if (flat) { pband_enc_flat(b, b->y0, b->y1, b->y0); if (b->state == BAND_OK && b->job->level == IMGPACK_MAX) pband_max_or(b); }
-  else if (b->job->level == IMGPACK_MAX) pband_code_max(b, 1, b->y0, b->y1);
-  else pband_enc_plain(b, b->y0, b->y1);
+  if (flat) { pband_enc_flat(b, b->y0, b->y1, b->y0); if (b->state == BAND_OK && b->job->level == IMGPACK_MAX) pband_max_or(b, 0); }
+  else if (b->job->level == IMGPACK_MAX) {         /* a photograph: the second model; other bands: the smaller of the two */
+    pband_code_max(b, 1, photo, b->y0, b->y1);
+    if (!photo && b->state == BAND_OK) pband_max_or(b, 1);
+  } else pband_enc_plain(b, b->y0, b->y1);
+}
+/* A band of a picture that was a JPEG is coded as the (Y, Cb, Cr) the pixels came from (see "pictures that were JPEGs"). */
+static void pband_enc(PBand *b)
+{
+  const Png *g = b->job->g; u8 *keep = NULL; u64 rep, tot; u32 ts[3]; int small;
+  pband_repeats(b, &rep, &tot, ts, &small);
+  const size_t npix = (size_t)(b->y1 - b->y0) * g->w, lit = tot ? (size_t)((u64)npix * (tot - rep) / tot) : npix;      /* pixels that do not repeat, about */
+  const int t = lit * 8 >= npix ? ycc_enc(g, b->job->U, b->y0, b->y1, &keep, &b->hdr, lit / 256) : 0;
+  if (t < 0) { b->state = BAND_NOMEM; return; }
+  b->ycc = t ? 1 + b->hdr.d[0] : 0;
+  pband_enc_how(b, rep, tot, ts, small);
+  if (t) {                                        /* the pixels as they were, for whatever reads them next */
+    const size_t stride = (size_t)g->w * (size_t)g->bpp + 1;
+    memcpy(b->job->U + (size_t)b->y0 * stride, keep, (size_t)(b->y1 - b->y0) * stride);
+    free(keep); free(b->hdr.d); memset(&b->hdr, 0, sizeof b->hdr);
+  }
 }
 static void pband_dec(PBand *b)
 {
   if (b->job->old) { pband_dec_plain(b); return; }
-  if (b->il < 1 || b->in[0] > 2) { b->state = BAND_BAD; return; }
-  if (b->in[0] == 2) pband_code_max(b, 0, b->y0, b->y1);
-  else if (b->in[0]) pband_dec_flat(b);
+  /* the first byte: 0 plain, 1 a drawing, 2 and 3 bit by bit with the first and the second model; 16 more for (Y, Cb, Cr) */
+  const Png *g = b->job->g;
+  if (b->il < 1 || (b->in[0] & 15) > 3 || b->in[0] > 19) { b->state = BAND_BAD; return; }
+  const int how = b->in[0] & 15;
+  if (b->in[0] >> 4) {
+    if (g->depth != 8 || (g->ctype != 2 && g->ctype != 6) || g->interlace || !(b->hl = ycc_lists(b->in + 1, b->il - 1))) { b->state = BAND_BAD; return; }
+    b->ycc = 1 + b->in[1];
+  }
+  if (how >= 2) pband_code_max(b, 0, how == 3, b->y0, b->y1);
+  else if (how) pband_dec_flat(b);
   else pband_dec_plain(b);
+  if (b->ycc && b->state == BAND_OK) b->state = ycc_dec(g, b->job->U, b->y0, b->y1, b->in + 1, b->hl);
 }
 static void pband_task(void *v) { PBand *b = (PBand *)v; if (b->enc) pband_enc(b); else pband_dec(b); }
 
@@ -3607,7 +4063,7 @@ FINL void pb_run(PTok *b, const int enc)
 {
   const Png *g = b->g; Coder *z = &b->z; FS f; PWalk wk; u8 *F = b->F; const size_t n = b->n;
   wk.px.rowmem = NULL;
-  if (!pcoder_init(z, enc, b->in, b->il, g->ctype == 3 || g->depth < 8) || !px_init(&wk.px, g, z, b->U, b->old)) { pcoder_free(z); free(wk.px.rowmem); b->state = BAND_NOMEM; return; }
+  if (!pcoder_init(z, enc, b->in, b->il, g->ctype == 3 || g->depth < 8) || !px_init(&wk.px, g, z, b->U, b->old, 0, 0)) { pcoder_free(z); free(wk.px.rowmem); b->state = BAND_NOMEM; return; }
   pfs_open(&f, z, enc);
   wk.more = prow_first(g, &wk.r); wk.x = 0; wk.ch = 0; wk.ft = 0; wk.F = F;
   px_row_begin(&wk.px, wk.r.pos, wk.r.rb, 0, 0, 0);
@@ -3934,8 +4390,10 @@ static void run_tasks(void *items, size_t isz, int n, int threads, void (*fn)(vo
    pixels:     [an interlaced image of 8 bits a sample or more: u32 length, the coded filter bytes of its rows] |
                u8 bands | per band u32 coded length | the bands
                (such an image is coded as plain rows, each behind a zero byte in place of a filter byte: see png_weave)
-   a band:     u8 kind, then its rows: 0 plain (the pixel model and the fast coder), 1 a drawing (tokens, see
-               "PNG: drawings"), 2 bit by bit (the pixel model and the max level's mixing coder)
+   a band:     u8 how its rows are coded: 0 plain (the pixel model and the fast coder), 1 a drawing (tokens, see
+               "PNG: drawings"), 2 or 3 bit by bit (the max level's mixing coder, with the first or the second
+               pixel model); 16 more if the pixels are coded as the (Y, Cb, Cr) of a JPEG, and then the lists
+               described at "PNG: pictures that were JPEGs" come next; then the rows
    Block table: u8 1, count (the blocks are zlib's own: full symbol buffers, fixed or dynamic as zlib would choose)
              or u8 0, count, then per block: tokens, u8 kind (+128: a byte of padding bits follows; +64: miniz began a new
                 piece of input here), and for kept headers their bit count and bits. Counts are 7 bits per byte, lowest
@@ -4037,7 +4495,7 @@ static void png_set_bands(PBand *bands, int nb, const PJob *job, int enc)
 int imgpack_debug_png_mode = -1;           /* test hook: 0, 1 or 2 makes the packer use that mode whenever it can */
 #ifdef IMGPACK_STATS
 int imgpack_stat_png[8];                  /* how the last PNG was packed: mode (-1: stored), strategy, level, filtered, memory level, window bits, bytes of corrections (-1: zlib's choices do not fit), regular block table */
-int imgpack_stat_pngb[3];                 /* and how many of its bands were coded plainly, as drawings, bit by bit */
+int imgpack_stat_pngb[5];                 /* and how many of its bands were coded plainly, as drawings, bit by bit; how many of the last with the second model; how many of all as (Y, Cb, Cr) */
 double imgpack_stat_px[8]; unsigned imgpack_stat_pxn[8];      /* and, for the bands coded bit by bit, the bits and decisions by kind: zero or not, sign, bit length, low bits, palette bits, filter bytes */
 #endif
 
@@ -4168,11 +4626,12 @@ static int png_encode_chunk(const u8 *d, size_t n, Buf *out, size_t *used, int l
     if (!ok) out->n = before;
 #ifdef IMGPACK_STATS
     { const int di[8] = { ok ? mode : -1, cfg.func, cfg.level, cfg.filtered, cfg.mem, cfg.wbits, oka ? (int)cor.n : -1, regular }; memcpy(imgpack_stat_png, di, sizeof di); }
-    imgpack_stat_pngb[0] = imgpack_stat_pngb[1] = imgpack_stat_pngb[2] = 0;
+    memset(imgpack_stat_pngb, 0, sizeof imgpack_stat_pngb);
     for (int k = 0; k < 8; k++) { imgpack_stat_px[k] = 0; imgpack_stat_pxn[k] = 0; }
-    if (ok && mode != 1) for (int i = 0; i < nbands; i++) if (bands[i].z.out.n && bands[i].z.out.d[0] < 3) {
-      imgpack_stat_pngb[bands[i].z.out.d[0]]++;
-      if (bands[i].z.out.d[0] == 2) for (int k = 0; k < 8; k++) { imgpack_stat_px[k] += bands[i].z.cost[k]; imgpack_stat_pxn[k] += bands[i].z.cnt[k]; }      /* the band's last coder was the one that was kept */
+    if (ok && mode != 1) for (int i = 0; i < nbands; i++) if (bands[i].z.out.n) {
+      const int how = bands[i].z.out.d[0] & 15;
+      imgpack_stat_pngb[how > 2 ? 2 : how]++; imgpack_stat_pngb[3] += how == 3; imgpack_stat_pngb[4] += bands[i].z.out.d[0] >> 4;
+      if (how >= 2) for (int k = 0; k < 8; k++) { imgpack_stat_px[k] += bands[i].z.cost[k]; imgpack_stat_pxn[k] += bands[i].z.cnt[k]; }      /* the band's last coder was the one that was kept */
     }
 #else
     (void)regular;

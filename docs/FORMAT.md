@@ -101,8 +101,17 @@ pixels  =  [ u32 length  filter_bytes ]              only for an interlaced imag
            u8 band_count                            1 to 255
            band_count x u32 length                  bytes of each band, its kind byte included
            the bands, one after another
-band    =  u8 kind                                  0 plain, 1 drawing, 2 bit by bit
+band    =  u8 kind                                  0 plain, 1 drawing, 2 bit by bit (first model), 3 bit by bit
+                                                    (second model); 16 more if the band holds Y, Cb, Cr
+           [ ycc_lists ]                            only if 16 was added
            coded rows
+ycc_lists = u8 grid                                 where the JPEG's 8 x 8 blocks begin: column + 8 * row, 0 to 63
+            u8 changes                              0 to 255
+            changes x ( u8 Cb  u8 Cr  u8 delta )    delta (as a signed byte) is added to the green table at (Cb, Cr)
+            count listed                            pixels that fit no triple
+            listed x ( count gap                    pixels between this one and the one listed before (from the
+                                                    band's first pixel, for the first), in row order
+                       u8 dR  u8 dG  u8 dB )        added to the pixel, modulo 256, after the conversion
 ```
 
 The unpacker rebuilds the image data in three steps. It decodes the *filtered bytes* (each
@@ -134,14 +143,34 @@ fast-level JPEG band: `fchunk`s as described above. The unit that a chunk counts
 - in a drawing band, 8 steps, where a step is a row's filter byte or one token;
 - in the two token streams, 16 tokens or stored-block bytes.
 
-A band of kind 2 is one binary arithmetic-coded stream, like a max-level JPEG band: the bit
-decisions of `prow_max` and `px_byte_max` in coding order, followed by four bytes that flush the
-coder.
+A band of kind 2 or 3 is one binary arithmetic-coded stream, like a max-level JPEG band: the bit
+decisions of `prow_max` and of `px_byte_max` (kind 2) or `px_byte_max2` (kind 3) in coding order,
+followed by four bytes that flush the coder.
 
 The packer chooses the kind of each band by itself: at the fast level 0 or 1; at the max level
-2, or 0 or 1 where that came out smaller (a drawing, a very small band). The unpacker follows
-the kind byte and does not need to know the level. The symbols and their contexts are defined in `imgpack.c` (`px_byte`,
-`prow_flat`, `px_byte_max`, `pb_run`, `pc_run`) and described in `ALGORITHM.md`.
+3 for a photograph, and for any other band the smallest of 0 or 1, 2 and 3. The unpacker follows
+the kind byte and does not need to know the level. The symbols and their contexts are defined in
+`imgpack.c` (`px_byte`, `prow_flat`, `px_byte_max`, `px_byte_max2`, `pb_run`, `pc_run`) and
+described in `ALGORITHM.md`.
+
+### Bands that hold Y, Cb, Cr
+
+Only in an image of 8 bits a sample with colour type 2 or 6 (RGB, RGBA) that is not coded pass
+by pass. The first three bytes of each pixel in the coded rows are then not red, green and blue
+but the `Y`, `Cb` and `Cr` of a JPEG; a fourth byte is alpha as usual. No byte leans on another
+in such a band. After decoding the rows the unpacker turns every pixel back, with
+`x = Cb - 128`, `z = Cr - 128` and `>>` an arithmetic shift:
+
+```
+R = clip( Y + ((91881 * z + 32768) >> 16) )
+G = clip( Y + ((-22554 * x - 46802 * z + 32768) >> 16) + change(Cb, Cr) )
+B = clip( Y + ((116130 * x + 32768) >> 16) )
+```
+
+where `clip` holds a value to 0..255 and `change` is 0 except at the places listed in `changes`.
+Then it adds the three differences of each listed pixel. A pixel index beyond the band is an
+error. `grid` is used only by kind 3 (see `px_byte_max2`): it shifts the rows and columns
+that count as the first of an 8 x 8 block, and the 2 x 2 groups of the colour planes.
 
 A drawing band's rows may copy pixels from any earlier row of the same band (of the same pass,
 where an interlaced image is coded pass by pass), never from another band.
@@ -187,6 +216,11 @@ holds the rest, and each block is written with fixed or dynamic codes as zlib wo
 zlib's `trees.c` does; `kind` 3 covers compressors that build them differently. In modes 1 and 2
 the bytes of a stored block are not tokens of the stream; mode 1 codes them as literals and mode
 2 takes them from the pixels.
+
+## Earlier files
+
+A chunk of type 3 written by the release before Y, Cb, Cr and the second model has bands of
+kinds 0, 1 and 2 only, coded exactly as they still are, and unpacks unchanged.
 
 ## PNG chunk of type 2
 

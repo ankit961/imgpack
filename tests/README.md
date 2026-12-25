@@ -6,7 +6,7 @@ tests/run_all.sh PHOTO_DIR [SAMPLE_DIR]
 
 `PHOTO_DIR` holds a few baseline JPEG photos; three is plenty. They are only read. `SAMPLE_DIR`
 is optional: a folder of unrelated `.jpg` and `.png` images that adds variety. The script exits
-with 0 only if every check passed. A full run at both levels takes twenty to forty minutes; the
+with 0 only if every check passed. A full run at both levels takes forty minutes to an hour; the
 max level under the sanitizers is the slow part.
 
 ## What you need
@@ -49,6 +49,7 @@ JPEG XL.
 |---|---|
 | PNGs written with zlib | written by the script itself with Python's `zlib` module: levels 0 to 9 with the filtered and the default strategy, Huffman-only, RLE and fixed codes, memory levels 1 to 9, windows of 512 bytes to 32 KB, one IDAT chunk or many, extra chunks before and after, incompressible rows (stored blocks), long runs, sizes on either side of zlib's window slide |
 | drawings | also written by the script: flat rectangles, a tile stamped a dozen times and a few specks, as RGB, RGBA, grey, 16-bit grey and RGB, palette and 1-bit images; a drawing above a photo; one flat colour; an interlaced drawing from ImageMagick |
+| pictures that were JPEGs | written by the script: a picture in which every pixel is what libjpeg's colour conversion gives for some whole-number Y, Cb, Cr, as RGB and with an alpha channel; the same from a decoder whose green table differs in places; with sixty pixels changed afterwards; with many pixels clipped at 255; and with only its upper half made that way. Also two pieces of a photo as ImageMagick decodes it, one cut on the JPEG's block grid and one off it |
 | PNGs from ImageMagick | each photo at several zlib levels, interlaced, 16-bit, grey, 4-bit grey, palette, with alpha |
 | tiny / odd sizes | crops of 1x1, 7x5, 17x13, 33x9, 250x3 and 3x250 pixels, a 1-bit image |
 | PNGs from other writers | `sips` (macOS ImageIO), Pillow at several settings, OpenCV; whichever are installed |
@@ -59,24 +60,32 @@ JPEG XL.
 
 For every file: pack, unpack and compare; the sanitizer build as above; pack again three times
 with each of the PNG modes (A, B, C) forced, through the environment variable `IMGPACK_PNG_MODE`,
-restoring and comparing each; and three more times with every band coded plainly, every band
-coded as a drawing, and drawings under mode C (`IMGPACK_PNG_FLAT`). With the statistics build it
-also checks that
+restoring and comparing each; three more times with every band coded plainly, every band
+coded as a drawing, and drawings under mode C (`IMGPACK_PNG_FLAT`); and once with no band
+allowed to be coded as the Y, Cb, Cr of a JPEG (`IMGPACK_PNG_YCC=0`). With the statistics build
+it also checks that
 
 - every PNG the script wrote with zlib is reproduced from zlib's settings alone, with no
   corrections, and likewise the browser's PNGs from the miniz emulation. (If Python's `zlib`
   module is really zlib-ng, as on some Linux systems, that check is reported but not required.);
 - the drawings are in fact coded as drawings;
-- bands are coded bit by bit at the max level and never at the fast level.
+- the four pictures that were JPEGs and must be recognized are coded as Y, Cb, Cr;
+- bands are coded bit by bit at the max level, some with each of its two models, and never at
+  the fast level.
 
-Packed PNGs in each mode and of each band kind are then damaged in the same six ways, 470 files
+Packed PNGs in each mode and of each band kind are then damaged in the same six ways, 690 files
 in all; `IMGPACK_DAMAGE=N` in the environment makes that N times as many.
 
-`tests/old_format` holds nine small synthetic PNGs and 22 files packed from them by the first
-release with PNG support (commit `152cb4e`), with each of its modes and with several bands. That
-release wrote a different PNG chunk (type 2), which the library still reads. The script unpacks
-each of them with the release and the sanitizer builds, compares the result with the PNG beside
-it, and damages three of them 30 times each.
+`tests/old_format` holds nine small synthetic PNGs and 40 files packed from them by earlier
+releases, which the library must keep reading:
+
+- 22 by the first release with PNG support (commit `152cb4e`), with each of its modes and with
+  several bands. That release wrote a different PNG chunk (type 2);
+- 18 by the second (commit `f92417d`), at the fast level (`name.r2-fast.imp`) and at the max
+  level (`name.r2-max.imp`). Its max level had one pixel model, and it knew nothing of Y, Cb, Cr.
+
+The script unpacks each of them with the release and the sanitizer builds, compares the result
+with the PNG beside it, and damages five of them 30 times each.
 
 `stress2.py` reuses the files of whichever script ran before it:
 

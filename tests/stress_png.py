@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Stress test for imgpack's PNG support: PNGs from several writers and with every zlib setting,
-photographs and drawings, exact restore, each of the three PNG modes and each way of coding a
-band forced in turn, a sanitizer build, broken PNGs, damaged packed files, and files packed by
-the first release with PNG support (tests/old_format), which must still unpack.
+photographs, drawings and pictures that were JPEGs once, exact restore, each of the three PNG
+modes and each way of coding a band forced in turn, a sanitizer build, broken PNGs, damaged
+packed files, and files packed by earlier releases (tests/old_format), which must still unpack.
 
 usage: stress_png.py PHOTO_DIR WORK_DIR RELEASE_EXE SANITIZER_EXE STATS_EXE [SAMPLE_DIR]
 
@@ -16,7 +16,7 @@ script with Python's zlib module. `sips` (macOS), Pillow and OpenCV are used whe
 from other writers; cjxl (libjxl) is optional and only used for a size comparison. The PNGs in
 tests/png_samples were written by a Chromium browser's canvas, which compresses with miniz.
 The level comes from the environment variable IMGPACK_LEVEL (1 fast, 2 max). IMGPACK_DAMAGE=N makes
-the damaged-file test N times as long (470 files by default).
+the damaged-file test N times as long (690 files by default).
 Exit code 0 only if every check passed."""
 import subprocess, hashlib, os, sys, struct, time, random, glob, zlib, re
 from concurrent.futures import ThreadPoolExecutor
@@ -146,6 +146,38 @@ dm = sh(['magick', '-size', '400x300', 'xc:white', '-fill', '#3060c0', '-draw', 
          '-stroke', 'black', '-draw', 'line 0,0 399,299', '-interlace', 'PNG', 'png:-'])
 if dm.returncode == 0 and dm.stdout: corpus.append((G7, 'drawn by ImageMagick, interlaced', dm.stdout))
 
+# ---- pictures that were JPEGs: every pixel is an output of the JPEG colour conversion, and the packer codes Y, Cb and Cr ----
+JRR = [(91881 * (i - 128) + 32768) >> 16 for i in range(256)]; JBB = [(116130 * (i - 128) + 32768) >> 16 for i in range(256)]
+JGR = [-46802 * (i - 128) for i in range(256)]; JGB = [-22554 * (i - 128) + 32768 for i in range(256)]
+def as_decoded(px, variant=0, bright=0):
+    """What libjpeg's conversion gives for the whole-number Y, Cb, Cr nearest to each pixel. variant: a decoder whose
+    green table is one lower at some places. bright: added to Y, so that many pixels are clipped at 255."""
+    cl = lambda v: 0 if v < 0 else (255 if v > 255 else v)
+    out = bytearray(len(px))
+    for i in range(0, len(px), 3):
+        r, g, b = px[i], px[i + 1], px[i + 2]
+        y = cl(((19595 * r + 38470 * g + 7471 * b + 32768) >> 16) + bright)
+        cb = cl(((-11059 * r - 21709 * g + 32768 * b + 32768) >> 16) + 128); cr = cl(((32768 * r - 27439 * g - 5329 * b + 32768) >> 16) + 128)
+        out[i] = cl(y + JRR[cr]); out[i + 2] = cl(y + JBB[cb])
+        out[i + 1] = cl(y + ((JGB[cb] + JGR[cr]) >> 16) - (1 if variant and (cb * 7 + cr * 13) % 97 == 0 else 0))
+    return bytes(out)
+GJ = 'pictures that were JPEGs'
+dec = as_decoded(rgb)
+stray = bytearray(dec)
+for _ in range(60):                                                    # a few pixels that no JPEG gives: the packer lists them
+    o = 3 * rnd.randrange(480 * 360); stray[o:o + 3] = bytes(rnd.randrange(256) for _ in range(3))
+rgba = bytearray(480 * 360 * 4); rgba[0::4] = dec[0::3]; rgba[1::4] = dec[1::3]; rgba[2::4] = dec[2::3]; rgba[3::4] = bytes((x * 5 + 40) & 255 for x in range(480 * 360))
+corpus += [(GJ, 'as the decoder gives it', zpng(480, 360, 2, 8, filt_rows(dec, 480, 360, 3, [1, 2]), 6)),
+           (GJ, 'with alpha', zpng(480, 360, 6, 8, filt_rows(bytes(rgba), 480, 360, 4, [1]), 6)),
+           (GJ, 'a decoder whose green table differs', zpng(480, 360, 2, 8, filt_rows(as_decoded(rgb, variant=1), 480, 360, 3, [1, 2]), 6)),
+           (GJ, 'with sixty other pixels', zpng(480, 360, 2, 8, filt_rows(bytes(stray), 480, 360, 3, [4]), 9)),
+           (GJ, 'bright, many pixels clipped', zpng(480, 360, 2, 8, filt_rows(as_decoded(rgb, bright=70), 480, 360, 3, [1, 2]), 6)),
+           (GJ, 'decoded above, not decoded below', zpng(480, 360, 2, 8, filt_rows(dec[:480 * 180 * 3] + rgb[480 * 180 * 3:], 480, 360, 3, [1]), 6))]
+MUST_YCC = ('as the decoder gives it', 'with alpha', 'a decoder whose green table differs', 'with sixty other pixels')
+for k, crop in enumerate(('640x480+16+32', '640x480+13+7')):                 # and from a real decoder, the second cut off the JPEG's block grid
+    r = sh(['magick', p0, '-crop', crop, '+repage', '-strip', 'png:-'])
+    if r.returncode == 0 and r.stdout: corpus.append((GJ, f'a photo as ImageMagick decodes it, cut at {crop[8:]}', r.stdout))
+
 # ---- PNGs from other writers ----
 def magick_variants(k):
     j = photos[k]; n = k + 1; out = []; G = 'PNGs from ImageMagick'
@@ -223,7 +255,7 @@ corpus += [(G6, 'cut off at 60%', base[:int(len(base) * .6)]),
            (G6, 'signature and header only', good[:33]),
            (G6, 'width zero', b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 0, 5, 8, 2, 0, 0, 0)) + good[33:]),
            (G6, 'no IEND', good[:-12])]
-REPACK = (G1, G7, 'PNGs from ImageMagick', 'PNGs from other writers', 'sample PNGs', GB, G5)    # groups whose files must come out smaller
+REPACK = (G1, G7, GJ, 'PNGs from ImageMagick', 'PNGs from other writers', 'sample PNGs', GB, G5)    # groups whose files must come out smaller
 
 def one(job):
     i, (g, nm, b) = job
@@ -239,21 +271,22 @@ def one(job):
     res['san'] = 'clean' if s.returncode == 0 and not s.stderr.strip() else f'rc={s.returncode} ' + s.stderr.decode(errors='replace')[:300]
     res['same'] = s.returncode == 0 and rd(w + '.san.imp') == rd(w + '.imp')
     st = sh([STA, 'c', w + '.in', w + '.st.imp', '-n', '-s']).stdout.decode(errors='replace')
-    mm = re.search(r'png: mode (\w)', st); cc = re.search(r'(\d+) bytes of corrections', st); bb = re.search(r'bands: (\d+) plain, (\d+) drawing, (\d+) bit by bit', st)
+    mm = re.search(r'png: mode (\w)', st); cc = re.search(r'(\d+) bytes of corrections', st)
+    bb = re.search(r'bands: (\d+) plain, (\d+) drawing, (\d+) bit by bit \((\d+) by the second model\), (\d+) as Y/Cb/Cr', st)
     res['mode'] = mm.group(1) if mm else '-'; res['cor'] = int(cc.group(1)) if cc else None
-    res['bands'] = tuple(int(x) for x in bb.groups()) if bb else (0, 0, 0)
+    res['bands'] = tuple(int(x) for x in bb.groups()) if bb else (0, 0, 0, 0, 0)       # plain, drawing, bit by bit, of those by the second model, as Y/Cb/Cr
     res['forced'] = []                                       # each of the three modes in turn, wherever the packer can use it
     for m in '012':
         env = dict(os.environ, IMGPACK_PNG_MODE=m); o = f'{w}.m{m}'
         a = sh([EXE, 'c', w + '.in', o, '-n'], env=env); e = sh([EXE, 'd', o, o + '.out']) if a.returncode == 0 else None
         res['forced'].append(bool(e and e.returncode == 0 and sha(rd(o + '.out')) == sha(b)))
-    res['kinds'] = []                                        # every band plain, every band as a drawing, and drawings under mode C
-    for tag, ev in (('f0', {'IMGPACK_PNG_FLAT': '0'}), ('f1', {'IMGPACK_PNG_FLAT': '1'}), ('f1m2', {'IMGPACK_PNG_FLAT': '1', 'IMGPACK_PNG_MODE': '2'})):
+    res['kinds'] = []                                        # every band plain, every band as a drawing, drawings under mode C, and no band as Y/Cb/Cr
+    for tag, ev in (('f0', {'IMGPACK_PNG_FLAT': '0'}), ('f1', {'IMGPACK_PNG_FLAT': '1'}), ('f1m2', {'IMGPACK_PNG_FLAT': '1', 'IMGPACK_PNG_MODE': '2'}), ('y0', {'IMGPACK_PNG_YCC': '0'})):
         env = dict(os.environ, **ev); o = f'{w}.{tag}'
         a = sh([EXE, 'c', w + '.in', o, '-n'], env=env); e = sh([EXE, 'd', o, o + '.out']) if a.returncode == 0 else None
         res['kinds'].append(bool(e and e.returncode == 0 and sha(rd(o + '.out')) == sha(b)))
     res['jxl'] = None
-    if g in REPACK[:6]:
+    if g in REPACK[:7]:
         open(w + '.png', 'wb').write(b)
         if sh(['cjxl', '--quiet', '-d', '0', '-e', '7', '--num_threads=1', w + '.png', w + '.jxl']).returncode == 0: res['jxl'] = os.path.getsize(w + '.jxl')
     return res
@@ -282,16 +315,20 @@ print(f"\nPNGs written with zlib whose compression is reproduced from the settin
 print(f"PNGs written by a browser (miniz) reproduced the same way, no corrections: {len(bx)} of {len(bz)}")
 dr = [r for r in R if r['g'] == G7 and r['n'] > 2000 and r['mode'] in 'AC']
 dx = [r for r in dr if r['bands'][1] + (r['bands'][2] if MAXLV else 0) > 0]
-nbit = sum(1 for r in R if r['bands'][2])
-okbit = nbit > 0 if MAXLV else nbit == 0
+nbit = sum(1 for r in R if r['bands'][2]); n2 = sum(1 for r in R if r['bands'][3]); n1 = sum(1 for r in R if r['bands'][2] > r['bands'][3])
+okbit = (n1 > 0 and n2 > 0) if MAXLV else nbit == 0
+jp = [r for r in R if r['g'] == GJ and r['nm'] in MUST_YCC]
+jx = [r for r in jp if r['bands'][4] > 0]
 print(f"drawings with bands coded as drawings{' (or bit by bit)' if MAXLV else ''}: {len(dx)} of {len(dr)}")
-print(f"files with bands coded bit by bit: {nbit}   ({'expected at the max level' if MAXLV else 'none expected at the fast level'})")
+print(f"files with bands coded bit by bit: {nbit}, by the first model {n1}, by the second {n2}   ({'both expected at the max level' if MAXLV else 'none expected at the fast level'})")
+print(f"pictures that were JPEGs with bands coded as Y/Cb/Cr: {len(jx)} of {len(jp)}   (in all files: {sum(1 for r in R if r['bands'][4])})")
 print(f"files that should pack but were stored unchanged: {len(stored)}")
 for r in stored[:8]: print('  ', r['g'], '|', r['nm'], r['n'], '->', r['packed'])
 print(f"problems: {len(bad)}")
 for r in bad[:12]: print('  ', r['g'], '|', r['nm'], '| exact', r['exact'], '| san', r['san'][:200], '| same', r['same'], '| modes', r['forced'], '| kinds', r['kinds'])
 
-# ---- files packed by the first release with PNG support: a different chunk type, which must still unpack ----
+# ---- files packed by earlier releases, which must still unpack: the first one with PNG support (another chunk type), and
+# the second (name.r2-fast.imp, name.r2-max.imp), whose max level had one pixel model only ----
 OLD = sorted(glob.glob(os.path.join(HERE, 'old_format', '*.imp')))
 def old_png(f): return rd(os.path.join(os.path.dirname(f), os.path.basename(f).split('.')[0] + '.png'))
 def oldfix(f):
@@ -299,7 +336,7 @@ def oldfix(f):
     a = sh([EXE, 'd', f, o]); s2 = sh([SAN, 'd', f, o + '.san'], t=900)
     return a.returncode == 0 and rd(o) == png and s2.returncode == 0 and not s2.stderr.strip() and rd(o + '.san') == png
 with ThreadPoolExecutor(8) as ex: O = list(ex.map(oldfix, OLD))
-print(f"\nfiles packed by the first release with PNG support unpack exactly, sanitizers clean: {sum(O)} of {len(O)}")
+print(f"\nfiles packed by earlier releases unpack exactly, sanitizers clean: {sum(O)} of {len(O)}")
 
 # ---- damaged packed files: the unpacker must reject them cleanly, never crash, hang or return a wrong file ----
 def find(pred):
@@ -308,7 +345,9 @@ targets = [(find(lambda k, c: R[k]['mode'] == 'A' and R[k]['n'] < 400_000 and c[
            (find(lambda k, c: R[k]['n'] < 400_000 and R[k]['n'] > 20_000), '.m2', 50), (find(lambda k, c: c[0] == 'tiny / odd sizes'), '', 40),
            (find(lambda k, c: 'noise' in c[1]), '.m0', 30),
            (find(lambda k, c: c[0] == G7 and c[1] == 'RGB'), '.f1', 60), (find(lambda k, c: c[0] == G7 and c[1] == 'RGBA'), '.f1m2', 40),
-           (find(lambda k, c: c[0] == G7 and c[1] == 'a drawing above a photo'), '', 40)]
+           (find(lambda k, c: c[0] == G7 and c[1] == 'a drawing above a photo'), '', 40),
+           (find(lambda k, c: c[0] == GJ and c[1] == 'with sixty other pixels'), '', 60), (find(lambda k, c: c[0] == GJ and c[1] == 'a decoder whose green table differs'), '', 40),
+           (find(lambda k, c: c[0] == GJ and c[1] == 'with alpha'), '.f1', 30), (find(lambda k, c: c[0] == GJ and c[1] == 'as the decoder gives it'), '.m2', 30)]
 jobs = []
 for idx, suffix, cnt in targets:
     if idx is None: continue
@@ -325,7 +364,7 @@ for idx, suffix, cnt in targets:
         elif kind == 4: b[rnd.randrange(min(len(b), 120))] = rnd.getrandbits(8)
         else: b = b + os.urandom(rnd.randrange(1, 64))
         jobs.append((len(jobs), bytes(b), orig))
-for f, cnt in [(f, 30) for f in OLD if os.path.basename(f) in ('rgb.c.imp', 'interlaced.b.imp', 'drawing.bands5.imp')]:      # and old-format files
+for f, cnt in [(f, 30) for f in OLD if os.path.basename(f) in ('rgb.c.imp', 'interlaced.b.imp', 'drawing.bands5.imp', 'rgb.r2-max.imp', 'rgba.r2-max.imp')]:      # and old-format files
     goodp, orig = rd(f), old_png(f)
     for k in range(cnt * DMG):
         b = bytearray(goodp)
@@ -347,7 +386,7 @@ def dmg(job):
 with ThreadPoolExecutor(8) as ex: D = list(ex.map(dmg, jobs))
 print(f'\ndamaged-file test ({len(D)} corrupted packed files, sanitizer build):')
 for k in sorted(set(D)): print(f'  {D.count(k):4d}  {k}')
-failed = bool(bad or stored or (REAL_ZLIB and len(zx) != len(z)) or len(bx) != len(bz) or len(dx) != len(dr) or not okbit or not OLD or not all(O)
+failed = bool(bad or stored or (REAL_ZLIB and len(zx) != len(z)) or len(bx) != len(bz) or len(dx) != len(dr) or not okbit or len(jx) != len(jp) or not OLD or not all(O)
               or any(d not in ('accepted, output identical', 'rejected cleanly') for d in D))
 print('\nRESULT:', 'FAILED' if failed else 'all checks passed')
 sys.exit(1 if failed else 0)

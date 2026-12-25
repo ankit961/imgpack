@@ -361,12 +361,13 @@ Packing:
    recording every token and every block (type, extent, and for a dynamic block where its
    code-length header sits).
 2. Undo the row filters to get the pixel bytes.
-3. Decide how each block will be written again (section 11.9), write the whole stream from the
+3. Decide how each block will be written again (section 11.10), write the whole stream from the
    recorded tokens and compare it with the original. A stream that does not come back bit for bit
    ends the attempt, and the PNG is stored unchanged.
 4. Code the pixels, band by band, each band in the way that suits it: byte by byte with the pixel
-   model (11.3), as a drawing (11.4), or at the max level bit by bit (11.5).
-5. Code the recipe for the tokens, in whichever of three modes is smallest (11.6 to 11.8).
+   model (11.3), as a drawing (11.4), or at the max level bit by bit (11.5). A band of a picture
+   that was a JPEG once is first turned into the numbers its pixels came from (11.6).
+5. Code the recipe for the tokens, in whichever of three modes is smallest (11.7 to 11.9).
 
 Unpacking decodes the pixel bytes, applies the row filters named by the filter bytes, obtains the
 tokens, writes the deflate blocks, adds the zlib header and Adler-32, cuts the stream into the
@@ -515,13 +516,13 @@ The band's first byte says which.
 ### 11.5 The max level
 
 At the max level a band's bytes go through the mixing coder of section 8 instead of the adaptive
-tables. The prediction is the same, median plus lean, but the miss is coded as single-bit
-decisions: is it zero; its sign; its bit length, in unary; the bits below the leading one. Each
-decision is estimated from sixteen contexts.
+tables. The miss is coded as single-bit decisions: is it zero; its sign; its bit length, in
+unary; the bits below the leading one. Each decision is estimated from sixteen contexts. There
+are two pixel models, and the band's first byte says which was used.
 
-The contexts are those of the fast level (the classes of the misses to the left and above, the
-energy, the byte before in the pixel, the linear prediction) plus what the fast level cannot
-afford:
+**The first model** keeps the prediction of the fast level, median plus lean. Its contexts are
+those of the fast level (the classes of the misses to the left and above, the energy, the byte
+before in the pixel, the linear prediction) plus what the fast level cannot afford:
 
 - the signed misses to the left, above, above-left, above-right and two to the left, and those
   of the two bytes before in the pixel;
@@ -536,18 +537,145 @@ afford:
 The bits below the leading one are the noisiest part. Their contexts include where two of the
 other predictions lie relative to the two values the bit decides between.
 
+**The second model** measures the miss from a better prediction. The median predictor reacts to
+the three nearest bytes and the adaptive linear prediction of 11.3 to the last few dozen. Neither
+knows what the whole picture is like: how sharp it is, how its channels follow each other, what
+the scaler or the camera did to it. A third prediction does, the *fitted* one:
+
+```
+F = a + w1 (b - a) + w2 (c - a) + w3 (d - a) + w4 (aa - a) + w5 (bb - a) + w6 (dd - a) + w7 (cc - a)
+      + w8 (bd - a) + w9 (bc - a) + w10 (aaa - a)
+      + five terms for each of up to two bytes this one leans on
+```
+
+Beyond the neighbours of 11.3 it looks at `bd` and `bc`, two rows up and one pixel to the right
+and to the left, and `aaa`, three pixels to the left. For a byte that leans on another, five more
+inputs are the steps that byte took: from the left pixel to this one, to the pixels above,
+above-left and above-right, and to the one two to the left; a byte whose partner leans on a
+third one (blue, on green, on red) gets five for each. That makes 10, 15 or 20 weights.
+
+The weights are the least-squares fit to everything the band has shown so far: the weights
+that would have made the squared misses smallest. Finding them needs the sum, over all bytes
+coded, of the product of every pair of inputs, and of every input with the value that came.
+These sums are kept exactly, as whole numbers. Every 64 bytes the weights take one step of the
+Gauss-Seidel method toward the solution (each weight in turn is set to what the equations ask of
+it, given the others), and every 16,384 bytes all sums are halved, so that the distant past
+counts for less than the last few rows. A small pull toward the weights the prediction started
+from (the plane through three neighbours, or the step of the byte leaned on) keeps the first
+steps sensible. One step every 64 bytes is enough because the sums change slowly: a full solve
+after every byte made the files 0.02% smaller.
+
+Every value involved is a whole number, so every CPU arrives at the same weights: an input is
+below 256 in size, a sum below 2^31, a weight at most 4 (held as 2^18), and the largest
+intermediate value below 2^53. The division in a step is an ordinary 64-bit division.
+
+The fitted prediction is close to the byte far more often than the median one in a photograph,
+and worse along the edges of flat shapes, where the median prediction is exactly right. So each
+byte's miss is measured from the fitted prediction unless the median one was twice as close on
+the bytes just coded around it (two each for the bytes to the left and above, one each for
+above-left and above-right, of how far each prediction was off).
+
+Its sixteen contexts are chosen anew, because some of the first model's say little once the miss
+is measured from a good prediction. They are: the classes of the misses to the left and above; a
+finer measure of how large the misses around were, with the signed sum of the two nearest; the
+signed misses around, as in the first model; how far the neighbours and the other predictions lie from the one
+used, including the median and the adaptive linear one; which of six neighbours lie above the
+prediction; the gradients; the brightness; and the place in the 8 x 8 grid.
+
+**Which model.** A band that the count of 11.4 calls a photograph is coded with the second
+model. Any other band is coded with both, as well as in the fast level's ways, and the smallest
+result is kept: on flat colour, text and sharp edges the first model wins, by up to 18% on the
+test images where it does.
+
 Palette images and depths below 8 bits are coded bit by bit in the context of the bytes around
-them (left, above, above-left, above-right, two to the left, two above) in eleven combinations.
+them (left, above, above-left, above-right, two to the left, two above) in eleven combinations,
+the same way under either model.
 
-A band that looks like a drawing is coded both as a drawing and bit by bit, and the smaller
-result is kept. Each band has its own coder state: 16 context tables of 1 MB plus the weights
-and correction maps, so a PNG at the max level needs about 17 MB per thread on top of the image.
+Each band has its own coder state: 16 context tables of 1 MB plus the weights and correction
+maps, so a PNG at the max level needs about 17 MB per thread on top of the image.
 
-Like the JPEG max level this is slow: coding the pixels takes about seven times the work it
-takes at the fast level, in both directions. In return a photo comes out about 9% smaller than
-at the fast level.
+Like the JPEG max level this is slow: coding the pixels takes several times the work it takes at
+the fast level, in both directions, and a band that is not a photograph is coded with both
+models, and where it looks like a drawing as one too, when packing. In return a photo comes out
+8 to 11% smaller than at the fast level.
 
-### 11.6 Mode A: the compressor's own choices
+### 11.6 Pictures that were JPEGs
+
+Many PNGs hold a picture that was a JPEG once: a photo from a phone's camera that an app decoded
+and saved again, a screenshot of a photo, an image converted for a tool that wanted PNG. The
+pixels of such a picture carry a mark of where they came from, and it is worth a great deal.
+
+A JPEG does not store red, green and blue. It stores a brightness `Y` and two colour values `Cb`
+and `Cr` for each pixel, and its decoder turns these three whole numbers into the pixel:
+
+```
+R = Y + f(Cr)           f(Cr)     = round(1.402 (Cr - 128))
+B = Y + g(Cb)           g(Cb)     = round(1.772 (Cb - 128))
+G = Y + h(Cb, Cr)       h(Cb, Cr) = round(-0.34414 (Cb - 128) - 0.71414 (Cr - 128))
+```
+
+each held to 0..255. There are 16.7 million triples to start from and 16.7 million colours to
+land on, but the map stretches: only 25.4% of all colours are the output of some triple. A
+picture that was never a JPEG has pixels all over; in one that was, every pixel is one of the
+quarter.
+
+A coder that works on red, green and blue does not know this. Given red and green, it spreads
+its estimate for blue over all values near its prediction, although only about one in four of
+them can occur. And it sees three channels that all carry the fine detail, where the JPEG had
+detail in `Y` only and two smooth planes beside it.
+
+So for a band in which (nearly) every pixel is an output of the conversion, imgpack codes the
+`Y`, `Cb` and `Cr` the pixels came from instead of the pixels, with the same pixel model and the
+same coders. No byte leans on another then: the three planes have little left in common.
+Unpacking converts back.
+
+**Finding the triple.** For a pixel with no byte at 0 or 255, nothing was clipped, and red and
+blue alone give `Y` and `Cb` for any `Cr` tried: `Y = R - f(Cr)`, and `Cb` is whichever value
+has `g(Cb) = B - Y`, if there is one. The usual formula for `Cr` from the pixel is at most one
+off, so `Cr` is tried from two below to two above it, and the triple is found when green agrees
+as well. Where a byte is 0 or 255 the true value may have been anything beyond, and any triple
+that gives the pixel after clipping will do: the packer searches around the `Cb` and `Cr` of the
+usual formula, in rings out to 12 steps away, for one whose three bounds on `Y` leave room.
+
+**Decoders that differ.** The numbers above are those of libjpeg, as 16-bit fractions, which
+libjpeg-turbo and nearly everything built on them share. Some decoders round the green term a
+little differently: two of the test images come from one whose `h` is one lower than libjpeg's
+at a dozen pairs `(Cb, Cr)`. The packer notices pairs that no pixel fits as they are, but that
+pixels fit if `h` there is one higher or one lower, always the same way, and sends a list of
+those changes to the table: up to 255 of them, three bytes each.
+
+**Pixels that do not fit.** A pixel may still fit no triple: a clipped one whose colour lies too
+far out, or a pixel that something drew over the picture later. Such pixels are listed, each
+with its place and how far it is from what its nearest triple gives. The route is taken only if
+at most one pixel has to be listed for every 256 that do not repeat a neighbour or an earlier
+run (the count of 11.4), and not at all for a band that is nearly all repeats: there the pixels
+are tokens of a drawing rather than bytes through the model, and the list would cost more than
+the route saves.
+
+The lists come right behind the band's first byte, which has 16 added to it when the band is
+coded this way.
+
+**The blocks.** In the max level's second model a decoded JPEG gets one thing more. `Y` is made
+of 8 x 8 blocks, so the first column and the first row of a block follow their neighbours less
+closely than the rest; and `Cb` and `Cr` were usually stored at half the size and doubled, so a
+colour value depends on which of the four places of its 2 x 2 group it has. Each of these four
+classes of a plane has its own fitted prediction and its own contexts. Where the blocks begin is
+found by the packer, as the column and the row (of eight) across whose edge brightness jumps
+most, and sent as one byte: a picture cropped out of a JPEG has its blocks anywhere.
+
+**What it gives.** The three test photos as an Android phone decodes and saves them: 6,031 KB
+at the fast level without this, 4,931 KB with it; 5,384 and 4,418 KB at the max level. That is
+18% either way. Two other test images that turned out to be decoded JPEGs, a cat and a
+microscope slide, are 22 and 25% smaller at the fast level. Time is unaffected at the fast
+level: finding the triples costs about what the missing lean saves.
+
+It applies to 8-bit RGB and RGBA, band by band. Pictures decoded by Apple's ImageIO or drawn
+through a Chromium canvas do not qualify: only about 60% of their pixels are outputs of this
+conversion, and nearly all the others are one off in one channel, so their decoders compute
+something slightly different that has not been worked out. Nor do pictures that were resized,
+sharpened or otherwise changed after decoding.
+
+### 11.7 Mode A: the compressor's own choices
 
 Nearly every PNG is written by zlib, usually through libpng. zlib's compressor is deterministic:
 the same bytes and the same settings give the same stream. So for such a PNG the recipe can be
@@ -603,7 +731,7 @@ bytes. The packer reads that off the stream and marks those blocks in the block 
 PNGs tried (photos up to 12 megapixels, drawings, gradients, transparency) are all reproduced
 with no corrections. The packer tries miniz when none of zlib's settings fits.
 
-### 11.7 Mode C: the choices described
+### 11.8 Mode C: the choices described
 
 Some PNGs come from other compressors: zlib-ng (Pillow since version 11), libdeflate, zopfli,
 miniz at its slower settings, hand-written encoders. Emulating each is not practical. But all of
@@ -640,7 +768,7 @@ cost 3.8 KB in a packed file of 769 KB; 99.8% of its 304,000 matches are the fir
 list and all are full length. At Pillow's `compress_level=1`, which uses a single-probe
 compressor, most matches are the token-start place instead.
 
-### 11.8 Mode B: literals and matches as they are
+### 11.9 Mode B: literals and matches as they are
 
 Mode B codes the token stream itself, in order. A bit says literal or match (context: literals
 since the last match). A literal byte goes through the pixel model of 11.3. A match is its
@@ -657,7 +785,7 @@ are found on whole pixels and its tokens cost less than deflate's. The packer tr
 the deflate stream is less than a third of the size of the data it holds, for palette and
 low-depth images, and always at the max level.
 
-### 11.9 Blocks and code lengths
+### 11.10 Blocks and code lengths
 
 The tokens say what the deflate stream contains; the blocks say how it is written. For each
 block the packer needs its extent, its type, and for a dynamic block the code lengths.
@@ -676,7 +804,7 @@ a block). Stored blocks, the padding bits in front of a stored block's length an
 block, and blocks of zero length are all representable, so any valid deflate stream can be
 written again.
 
-### 11.10 Getting the identical file back
+### 11.11 Getting the identical file back
 
 - The packer inflates with its own inflater, which accepts only a complete zlib stream with a
   correct Adler-32 and nothing after it, of exactly the size the header implies.
@@ -689,7 +817,7 @@ written again.
   also lead to storing the file unchanged, since the unpacker could not regenerate them.
 - The CRC-32 of the whole original file is checked after unpacking, as for a JPEG.
 
-### 11.11 Design notes
+### 11.12 Design notes
 
 Measured on twelve test PNGs (photos, textures, a screenshot, 8 and 16 bits; 11.6 MB), counting
 every byte as coded by the pixel model:
@@ -778,8 +906,57 @@ the miss zero, 26%; its sign, 17%; its bit length, 34%; the bits below the leadi
 Signs and low bits of camera noise do not compress, which is why lossless coding of a photo's
 pixels levels off at around two to three bits per byte.
 
+The second model of the max level. Unless said otherwise the figures are for six pictures that
+were never JPEGs (two photos scaled down by different programs, three other colour photos, a
+grey one; 2.6 MB packed with the first model):
+
+- measuring the miss from the adaptive linear prediction of 11.3 instead of the median one, on
+  a set that also held decoded JPEGs: some pictures 1% smaller, the decoded JPEGs 0.8% larger,
+  0.2% larger in all; from the mean of the two, 0.1% larger;
+- a least-squares fit with a short memory (about 50 bytes): 1.0% smaller as contexts, 1.2% as
+  the prediction. With a long memory (about 10,000 bytes), as the prediction: 1.8%. Both,
+  averaged with the adaptive linear one: 2.2%, at twice the work. Only the long one was kept;
+- the fit was first tried in floating point with a full solve after every byte. One
+  Gauss-Seidel step every 128 bytes gave the same sizes to within 0.02%, and the version in
+  whole numbers the same again;
+- how hard the fit is pulled toward its starting weights matters on decoded JPEGs, whose smooth
+  blocks obey a linear rule almost exactly: in the floating-point trials a pull ten times as
+  strong cost 0.2 to 0.4% on pieces of a phone photo and a hundred times as strong 1.1 to 1.4%.
+  On other pictures it made no difference;
+- halving the sums every 4,096 bytes instead of every 16,384: 0.03% worse; every 65,536: 0.07%
+  worse; every 262,144: 0.16% worse. Fifteen neighbours instead of ten: 0.14% worse;
+- of twenty contexts tried, eight could each be removed at no cost on these pictures (two of
+  them earn their place on decoded JPEGs), and the sixteen kept do 0.07% better than the twenty;
+- learning rates, the limit on a context's count, and tables four times as large: each within
+  0.06%. Green coded first: 1.0% larger;
+- on flat pictures the second model is worse than the first: a grey picture of the moon 17%
+  larger, a mask 18%, a chart 13%, scanned text 3%. Letting each byte choose what its miss is
+  measured from, by which prediction had been closer nearby, halved these losses but cost 0.3%
+  on photos; with "twice as close" as the bar the photos lose nothing, and the rest is left to
+  coding such bands with both models.
+
+Pictures that were JPEGs:
+
+- the three planes coded with the lean kept (`Cb` leaning on `Y`, `Cr` on `Cb`) came out 5 to
+  12% larger than without it, larger even than the planes coded as three separate grey images;
+- a 640 x 480 piece of a phone photo at the max level: 189.0 KB as RGB with the first model,
+  159.2 KB as three planes with it, 157.9 KB with the second model, 154.0 KB with a fit and
+  contexts of their own for the first column and row of a block and for the four places of a
+  colour group. Brightness is about five sixths of what remains;
+- the place of the blocks matters where a picture was cut out of a JPEG: a microscope slide
+  whose blocks begin at column 5 and row 3 is 1.6% smaller with the right place than with
+  column 0 and row 0. A picture without visible blocks loses 0.5% to the block classes;
+- a drawing in a few flat colours, 99.94% of whose pixels happen to be outputs of the
+  conversion, came out twice as large this way: the other pixels, on the edges of shapes, had
+  to be listed, and the list outweighed the 5 KB the file otherwise takes. Hence the rule that
+  ties the list to the pixels that do not repeat.
+
 Not done: 16-bit images are modelled a byte at a time, the low byte leaning on its high byte,
-instead of as 16-bit numbers; on photographs with real 16-bit detail JPEG XL is 1 to 4% smaller
-than the max level. And zlib's rule for storing an incompressible block uncoded is not part of
-the "as zlib would" block table, so a PNG written with a tiny memory level (blocks of a hundred
-tokens) carries two bytes per block.
+instead of as 16-bit numbers; on photographs with real 16-bit detail JPEG XL is up to 7% smaller
+than the max level. A decoded JPEG holds far less than its pixels suggest: its colour planes
+were a quarter of the size before the decoder doubled them, and every 8 x 8 block of brightness
+was a handful of whole-number coefficients. Recovering those, which is to say the JPEG itself,
+would shrink such a PNG several times over; imgpack stops at the three numbers per pixel. And
+zlib's rule for storing an incompressible block uncoded is not part of the "as zlib would" block
+table, so a PNG written with a tiny memory level (blocks of a hundred tokens) carries two bytes
+per block.
